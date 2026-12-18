@@ -408,7 +408,14 @@ def fetch_impact_ytd(account_sid: str, auth_token: str, now: datetime, *, requir
             raise ConnectorError("validation")
         total += _valid_amount(raw_amount)
         day_count += 1
-    if day_count > 366:
+    # Historical months can legitimately be empty, but never accept a
+    # truncated report as a complete month (including an empty first page).
+    try:
+        pages = int(root.get("numpages", "1"))
+        reported = int(root.get("total", str(day_count)))
+    except ValueError as error:
+        raise ConnectorError("malformed_response") from error
+    if pages < 0 or pages > 1 or reported != day_count or day_count > 366:
         raise ConnectorError("validation")
     if day_count == 0 and require_rows:
         raise ConnectorError("empty_data")
@@ -479,13 +486,18 @@ def fetch_redventures_ytd(
         if not isinstance(rows, list):
             raise ConnectorError("malformed_response")
         pagination = reporting.get("pagination", {})
-        if isinstance(pagination, dict) and (pagination.get("totalPages", 1) > 1
-            or pagination.get("totalEntries", len(rows)) > len(rows)):
+        if not isinstance(pagination, dict):
+            raise ConnectorError("malformed_response")
+        pages = pagination.get("totalPages", 1)
+        entries = pagination.get("totalEntries", len(rows))
+        if type(pages) is not int or type(entries) is not int:
+            raise ConnectorError("malformed_response")
+        if pages < 0 or pages > 1 or entries != len(rows):
             raise ConnectorError("validation")
         for row in rows:
             if not isinstance(row, dict) or "commission" not in row:
                 raise ConnectorError("malformed_response")
-            total += _valid_amount(row.get("commission") or 0)
+            total += _valid_amount(row["commission"])
             row_count += 1
     if row_count == 0 and require_rows:
         raise ConnectorError("empty_data")

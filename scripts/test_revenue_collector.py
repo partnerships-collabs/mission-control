@@ -172,6 +172,61 @@ class ConnectorTests(unittest.TestCase):
             )
         self.assertEqual(total, 0.0)
 
+    def test_platform_ranges_and_explicit_zero_on_leap_day(self):
+        start, end = date(2024, 2, 29), datetime(2024, 2, 29)
+        report = "<Response><Records><Record><Total_Cost>0</Total_Cost></Record></Records></Response>"
+        with mock.patch.object(collector.requests, "get", return_value=FakeResponse(text=report)) as get:
+            self.assertEqual(collector.fetch_impact_ytd("sid", "token", end, start_date=start), 0)
+            self.assertEqual(get.call_args.kwargs["params"], {
+                "START_DATE": "2024-02-29", "END_DATE": "2024-02-29", "PageSize": 1000})
+        with mock.patch.object(collector.requests, "post", return_value=FakeResponse(payload={"data": [{"earnings": "0.00"}]})) as post:
+            self.assertEqual(collector.fetch_adsbymoney_ytd("key", end, start_date=start), 0)
+            self.assertEqual(post.call_args.kwargs["json"], {
+                "api_token": "key", "start_at": "2024-02-29", "end_at": "2024-02-29"})
+        self.assertEqual(collector._redventures_windows(date(2024, 3, 1), date(2024, 1, 30)), [
+            ("2024-01-30 00:00:00", "2024-02-29 23:59:59"),
+            ("2024-03-01 00:00:00", "2024-03-01 23:59:59")])
+
+    def test_impact_rejects_incomplete_reports_and_invalid_daily_payouts(self):
+        good = "<Record><Total_Cost>25</Total_Cost></Record>"
+        for attrs, body in [
+            ('', "<Records>" + good + "<Record/></Records>"),
+            ('', "<Records>" + good + "<Record><Total_Cost/></Record></Records>"),
+            ('', "<Records>" + good + "<Record><Total_Cost>-1</Total_Cost></Record></Records>"),
+            ('', "<Status>ERROR</Status><Records>" + good + "</Records>"),
+            (' numpages="2"', "<Records>" + good + "</Records>"),
+            (' total="3"', "<Records>" + good + "</Records>"),
+            (' total="unknown"', "<Records/>"),
+        ]:
+            response = FakeResponse(text=f"<Response{attrs}>{body}</Response>")
+            with self.subTest(attrs=attrs, body=body), mock.patch.object(collector.requests, "get", return_value=response):
+                with self.assertRaises(collector.ConnectorError):
+                    collector.fetch_impact_ytd("sid", "token", datetime(2024, 1, 10), require_rows=False)
+
+    def test_redventures_never_coerces_missing_or_invalid_commissions_to_zero(self):
+        def fetch():
+            return collector.fetch_redventures_ytd("id", "secret", "property", datetime(2024, 1, 1),
+                                                   access_token="fixture", require_rows=False)
+        for row in [{}, *({"commission": v} for v in (None, "", False, -1, "NaN"))]:
+            response = FakeResponse(payload={"overviewReporting": {"page": [{"commission": 7}, row]}})
+            with self.subTest(row=row), mock.patch.object(collector.requests, "get", return_value=response):
+                with self.assertRaises(collector.ConnectorError):
+                    fetch()
+        for page in [{"page": [{"commission": 0}], "pagination": {"totalEntries": 2}},
+                     {"page": [], "pagination": None}, {"page": [], "pagination": {"totalEntries": None}},
+                     {"page": None}, {"page": [], "pagination": {"totalPages": 2}}]:
+            with self.subTest(page=page), mock.patch.object(collector.requests, "get",
+                    return_value=FakeResponse(payload={"overviewReporting": page})):
+                with self.assertRaises(collector.ConnectorError):
+                    fetch()
+
+    def test_ads_invalid_campaign_cannot_be_hidden_by_positive_earnings(self):
+        for campaign in [{}, {"earnings": None, "clicks": 1}, {"earnings": -1}, {"earnings": False}]:
+            response = FakeResponse(payload={"data": [{"earnings": 20}, campaign]})
+            with self.subTest(campaign=campaign), mock.patch.object(collector.requests, "post", return_value=response):
+                with self.assertRaises(collector.ConnectorError):
+                    collector.fetch_adsbymoney_ytd("key", datetime(2024, 1, 1), require_rows=False)
+
     def test_impact_sums_total_cost(self):
         report = (
             "<Response><Status>OK</Status><Records>"
