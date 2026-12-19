@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {reconcileMonday,deriveCloseDays,assertOverrideEvidenceStable} from '../convex/reconcileMonday';
 import {chicagoDate,canonical} from '../convex/realtimeRevenueModel';
-import {configureRealtime,enqueueCloseEvent,claimCloseRefresh,failCloseRefresh,recoverCloseQueue,fetchCloseFacts,finishCloseRefresh,publishCloseRefresh as publishCloseRefreshAction} from '../convex/realtimeRevenue';
+import {configureRealtime,enqueueCloseEvent,claimCloseRefresh,failCloseRefresh,recoverCloseQueue,fetchCloseFacts,publishCloseRefresh as publishCloseRefreshAction} from '../convex/realtimeRevenue';
+import {getFunctionName} from 'convex/server';
 import {evidenceChunk,evidenceComplete} from '../convex/revenueEvidence';
 import {recordIngestionReceipt,unifiedReport,unifiedHealthReport} from '../convex/unifiedRevenue';
 import {convexActionCtx,convexValue,publishCloseRefresh,publishUnifiedRun} from './convex-harness';
@@ -288,32 +289,146 @@ test('Convex RPC serialization of rows and closeDays still publishes and rejects
   const originalMutation=ctx.runMutation;
   ctx.runMutation=async(ref:any,args:any={})=>{
     const serialized=convexValue(args);
-    if(serialized?.rowsDigest)captured=serialized;
+    if(serialized?.closeDays&&serialized?.rowsDigest)captured=serialized;
     return originalMutation(ref,args);
   };
   const published=await (publishCloseRefreshAction as any)._handler(ctx,{lease:claim.lease,version:claim.version,baselineId:claim.baselineId,facts,startedAt,fetchedAt});
   assert.equal(published.verified,true);
   assert.ok(captured?.rowsDigest);
+  assert.ok(captured?.closeDays);
   assert.notEqual(JSON.stringify(captured.closeDays),JSON.stringify(closeDays));
 
   await call(enqueueCloseEvent,s.ctx,event({eventId:'ev_tamperrows'}));
   const rowsClaim=await call(claimCloseRefresh,s.ctx);assert.ok(rowsClaim);
-  let rowsArgs:any;
+  const beforeRows=(await unifiedReport(s.ctx))!.snapshot.datasetId;
   const rowsCtx=convexActionCtx(s.ctx);
-  rowsCtx.runMutation=async(_ref:any,args:any={})=>{rowsArgs=convexValue(args);return {captured:true};};
-  await (publishCloseRefreshAction as any)._handler(rowsCtx,{lease:rowsClaim.lease,version:rowsClaim.version,baselineId:rowsClaim.baselineId,facts,startedAt,fetchedAt});
-  rowsArgs.rows[0]={...rowsArgs.rows[0],grossCents:(rowsArgs.rows[0].grossCents??0)+1};
-  await assert.rejects(()=>call(finishCloseRefresh,s.ctx,rowsArgs),/reconciliation_parity_failed/);
+  const originalRowsMutation=rowsCtx.runMutation;
+  let rowsAudit='';
+  rowsCtx.runMutation=async(ref:any,args:any={})=>{
+    const result=await originalRowsMutation(ref,args);
+    if(getFunctionName(ref)==='revenue:beginCloseRefreshStaging')rowsAudit=result.mondayAuditId;
+    if(getFunctionName(ref)==='revenue:stageMondayRefreshChunk'){
+      const chunk=s.table('revenue_monday_chunks').find((row:any)=>row.auditId===rowsAudit&&row.index===args.index);
+      if(chunk)chunk.rows[0]={...chunk.rows[0],grossCents:(chunk.rows[0].grossCents??0)+1};
+    }
+    return result;
+  };
+  await assert.rejects(()=>(publishCloseRefreshAction as any)._handler(rowsCtx,{lease:rowsClaim.lease,version:rowsClaim.version,baselineId:rowsClaim.baselineId,facts,startedAt,fetchedAt}),/reconciliation_parity_failed/);
+  assert.equal((await unifiedReport(s.ctx))!.snapshot.datasetId,beforeRows);
 
   await s.db.patch(s.state()._id,{leaseUntil:Date.now()-1});
   await call(recoverCloseQueue,s.ctx);
   const daysClaim=await call(claimCloseRefresh,s.ctx);assert.ok(daysClaim);
-  let daysArgs:any;
   const daysCtx=convexActionCtx(s.ctx);
-  daysCtx.runMutation=async(_ref:any,args:any={})=>{daysArgs=convexValue(args);return {captured:true};};
-  await (publishCloseRefreshAction as any)._handler(daysCtx,{lease:daysClaim.lease,version:daysClaim.version,baselineId:daysClaim.baselineId,facts,startedAt,fetchedAt});
-  daysArgs.closeDays=daysArgs.closeDays.map((day:any,i:number)=>i===0?{...day,amountCents:day.amountCents+1}:day);
-  await assert.rejects(()=>call(finishCloseRefresh,s.ctx,daysArgs),/reconciliation_parity_failed/);
+  const originalDaysMutation=daysCtx.runMutation;
+  daysCtx.runMutation=async(ref:any,args:any={})=>{
+    const serialized=convexValue(args);
+    if(getFunctionName(ref)==='revenue:sealCloseRefreshStaging'){
+      serialized.closeDays=serialized.closeDays.map((day:any,i:number)=>i===0?{...day,amountCents:day.amountCents+1}:day);
+      return originalDaysMutation(ref,serialized);
+    }
+    return originalDaysMutation(ref,args);
+  };
+  await assert.rejects(()=>(publishCloseRefreshAction as any)._handler(daysCtx,{lease:daysClaim.lease,version:daysClaim.version,baselineId:daysClaim.baselineId,facts,startedAt,fetchedAt}),/reconciliation_parity_failed/);
+  assert.equal((await unifiedReport(s.ctx))!.snapshot.datasetId,beforeRows);
+});
+
+function payloadBytes(value:unknown){return JSON.stringify(value)?.length??0;}
+
+async function seedScaleBaseline(s:ReturnType<typeof store>,factCount:number,itemCount:number){
+  const time=new Date().toISOString(),date=chicagoDate();
+  const facts=Array.from({length:factCount},(_,i)=>fact({id:'oppo_'+i,value:10000+(i%50),date_won:date,lead_name:'Brand '+i,note:'Brand '+i+' x Creator'}));
+  const items=Array.from({length:itemCount},(_,i)=>item({
+    itemId:String(i+1),
+    name:i===0?'MSN x Creator':'Affiliate '+i+' x Creator',
+    invoice:String(i+1),
+    grossCents:10000+(i%25),
+    supplemental:i!==0,
+  }));
+  const rows=reconcileMonday(items,facts,{},date),auditId=crypto.randomUUID();
+  for(let i=0;i<items.length;i+=100)await call(evidenceChunk,s.ctx,{auditId,kind:'monday',index:i/100,items:items.slice(i,i+100),close:[]});
+  for(let i=0;i<facts.length;i+=100)await call(evidenceChunk,s.ctx,{auditId,kind:'close',index:i/100,items:[],close:facts.slice(i,i+100)});
+  await call(evidenceComplete,s.ctx,{auditId,itemChunks:Math.ceil(items.length/100),closeChunks:Math.ceil(facts.length/100),creatorAliases:{}});
+  for(let i=0;i<rows.length;i+=100)await s.db.insert('revenue_monday_chunks',{auditId,index:i/100,rows:rows.slice(i,i+100)});
+  await s.db.insert('revenue_monday_audits',{auditId,snapshotDate:date,fetchedAt:time,ruleVersion:'2026-09-18.msn-paid:test',digest:'scale',closeEvidenceCount:facts.length,impactEvidenceCount:1,summary:summarizeMondayRows(rows,date)});
+  const platformMonths=[];
+  for(let y=2020;y<=Number(date.slice(0,4));y++)for(let m=1;m<=12;m++){const month=`${y}-${String(m).padStart(2,'0')}`;if(month<=date.slice(0,7))platformMonths.push({month,impactCents:100,redventuresCents:1,adsbymoneyCents:2});}
+  const args:any={collectorRunId:crypto.randomUUID(),snapshotDate:date,collectorStartedAt:time,collectorCompletedAt:time,mode:'publish',goalUsd:25000000,mondayAuditId:auditId,evidenceId:auditId,closeDays:deriveCloseDays(facts,date),platformMonths,
+    sourceHealth:Object.fromEntries(UNIFIED_SOURCES.map(k=>[k,{status:'success',amountUsd:0,reused:false,fetchedAt:time}]))};
+  const derived=deriveUnifiedSnapshot(args,rows);for(const k of UNIFIED_SOURCES)args.sourceHealth[k].amountUsd=derived.sources[k];
+  return {args,facts,items,rows,derived};
+}
+
+test('large Close refresh stages chunks and keeps the publish mutation tiny',async()=>{
+  const s=store();
+  await call(configureRealtime,s.ctx,{...identity,mode:'shadow'});
+  const baseline=await seedScaleBaseline(s,1506,3434);
+  assert.equal((await publish(s.ctx,baseline.args)).published,true);
+  await s.refresh(baseline.facts);
+  await call(configureRealtime,s.ctx,{...identity,mode:'live'});
+  const claim=await call(claimCloseRefresh,s.ctx);assert.ok(claim);
+  const before=(await unifiedReport(s.ctx))!.snapshot.datasetId;
+  const mutations:Array<{name:string;argBytes:number;ms:number;writes:number;writeBytes:number;maxFacts:number;maxRows:number}>=[];
+  const ctx=convexActionCtx(s.ctx);
+  const originalMutation=ctx.runMutation;
+  const originalInsert=s.db.insert.bind(s.db);
+  ctx.runMutation=async(ref:any,args:any={})=>{
+    const name=getFunctionName(ref);
+    const sample={name,argBytes:payloadBytes(args),ms:0,writes:0,writeBytes:0,
+      maxFacts:Array.isArray(args.facts)?args.facts.length:0,maxRows:Array.isArray(args.rows)?args.rows.length:0};
+    s.db.insert=async(table:string,row:any)=>{sample.writes++;sample.writeBytes+=payloadBytes(row);return originalInsert(table,row);};
+    const started=performance.now();
+    try{return await originalMutation(ref,args);}
+    finally{sample.ms=performance.now()-started;s.db.insert=originalInsert;mutations.push(sample);}
+  };
+  const startedAt=new Date().toISOString(),fetchedAt=new Date().toISOString();
+  const published=await (publishCloseRefreshAction as any)._handler(ctx,{lease:claim.lease,version:claim.version,baselineId:claim.baselineId,facts:baseline.facts,startedAt,fetchedAt});
+  assert.equal(published.published,true,JSON.stringify(published));
+  assert.equal(published.verified,true);
+  const report=await unifiedReport(s.ctx);
+  assert.equal(report!.snapshot.datasetId,published.runId);
+  assert.notEqual(report!.snapshot.datasetId,before);
+  assert.equal(s.table('revenue_close_captures').filter((row:any)=>row.runId===published.runId).length,Math.ceil(baseline.facts.length/100));
+  assert.equal(s.table('revenue_monday_chunks').filter((row:any)=>row.auditId===report!.snapshot.monday.auditId).length,Math.ceil(baseline.rows.length/100));
+  const finish=mutations.find(row=>row.name==='revenue:finishCloseRefresh');
+  assert.ok(finish,'finishCloseRefresh must run');
+  assert.equal(finish!.maxFacts,0);
+  assert.equal(finish!.maxRows,0);
+  assert.ok(finish!.argBytes<2000,`finish args were ${finish!.argBytes} bytes`);
+  assert.ok(finish!.writes<=3,`finish wrote ${finish!.writes} documents`);
+  assert.ok(finish!.ms<200,`finishCloseRefresh took ${finish!.ms.toFixed(1)}ms`);
+  for(const mutation of mutations){
+    assert.ok(mutation.maxFacts<=100,`${mutation.name} received ${mutation.maxFacts} Close facts`);
+    assert.ok(mutation.maxRows<=100,`${mutation.name} received ${mutation.maxRows} Monday rows`);
+    if(mutation.name==='revenue:stageCloseCaptureChunk'||mutation.name==='revenue:stageMondayRefreshChunk'){
+      assert.equal(mutation.writes,1);
+      assert.ok(mutation.argBytes<500000);
+    }
+    if(mutation.name!=='revenue:finishCloseRefresh')assert.ok(!('facts' in (mutation as any) && mutation.maxFacts>100));
+  }
+  assert.ok(mutations.filter(row=>row.name==='revenue:stageCloseCaptureChunk').length>=15);
+  assert.ok(mutations.filter(row=>row.name==='revenue:stageMondayRefreshChunk').length>=34);
+});
+
+test('partial Close refresh staging never moves the publication pointer',async()=>{
+  const s=store();await s.initialize();await call(configureRealtime,s.ctx,{...identity,mode:'live'});
+  const claim=await call(claimCloseRefresh,s.ctx);assert.ok(claim);
+  const before=(await unifiedReport(s.ctx))!.snapshot.datasetId;
+  const ctx=convexActionCtx(s.ctx);
+  const originalMutation=ctx.runMutation;
+  ctx.runMutation=async(ref:any,args:any={})=>{
+    if(getFunctionName(ref)==='revenue:stageMondayRefreshChunk')throw Error('simulated_staging_failure');
+    return originalMutation(ref,args);
+  };
+  await assert.rejects(()=>(publishCloseRefreshAction as any)._handler(ctx,{lease:claim.lease,version:claim.version,baselineId:claim.baselineId,facts:[fact()],startedAt:new Date().toISOString(),fetchedAt:new Date().toISOString()}),/simulated_staging_failure/);
+  assert.equal((await unifiedReport(s.ctx))!.snapshot.datasetId,before);
+  assert.equal(s.table('revenue_close_refresh_staging').length,1);
+  assert.equal(s.table('revenue_close_refresh_staging')[0].sealed,false);
+  await s.db.patch(s.state()._id,{leaseUntil:Date.now()-1});
+  await call(recoverCloseQueue,s.ctx);
+  const published=await s.refresh([fact({value:15000})]);
+  assert.equal(published.published,true);
+  assert.equal((await unifiedReport(s.ctx))!.snapshot.sources.close,150);
 });
 
 test('new wins for another creator do not invalidate reviewed payments for the same brand',()=>{

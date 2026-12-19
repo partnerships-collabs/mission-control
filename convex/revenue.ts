@@ -2,7 +2,7 @@ import { monthlyRevenueValidator } from './monthlyRevenueValidator';
 import { activePublication, unifiedReport, unifiedYtdSnapshot, unifiedHealthReport } from './unifiedRevenue';
 export { recordUnifiedRun, recordUnifiedRunInternal, unifiedPublishLookup } from './unifiedRevenue';
 export {evidenceChunk,evidenceComplete,evidenceManifestInternal,evidenceChunkPageInternal} from './revenueEvidence';
-export {configureRealtime,enqueueCloseEvent,claimCloseRefresh,finishCloseRefresh,failCloseRefresh,publishCloseRefresh,refreshCloseRealtime,realtimeStatus,recoverCloseQueue,closeRefreshBaselineInternal} from './realtimeRevenue';
+export {configureRealtime,enqueueCloseEvent,claimCloseRefresh,beginCloseRefreshStaging,stageCloseCaptureChunk,stageMondayRefreshChunk,sealCloseRefreshStaging,finishCloseRefresh,failCloseRefresh,publishCloseRefresh,refreshCloseRealtime,realtimeStatus,recoverCloseQueue,closeRefreshBaselineInternal,closeCaptureChunkPageInternal} from './realtimeRevenue';
 export {mondayAuditInternal,mondayChunkPageInternal} from './mondayRevenue';
 import { validMonthlyRevenue } from './monthlyRevenueMath';
 import { internalAction, internalMutation, internalQuery } from "./_generated/server";
