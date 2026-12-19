@@ -26,7 +26,7 @@ export function canonical(value:unknown):string {
     return out+']';
   }
   if(value&&typeof value==='object'){
-    const entries=Object.entries(value as Record<string,unknown>);
+    const entries=Object.entries(value as Record<string,unknown>).filter(([,entry])=>entry!==undefined);
     entries.sort(([a],[b])=>a.localeCompare(b));
     let out='{';
     for(let i=0;i<entries.length;i++){

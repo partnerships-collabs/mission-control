@@ -3,10 +3,10 @@ import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {reconcileMonday,deriveCloseDays,assertOverrideEvidenceStable} from '../convex/reconcileMonday';
 import {chicagoDate,canonical} from '../convex/realtimeRevenueModel';
-import {configureRealtime,enqueueCloseEvent,claimCloseRefresh,failCloseRefresh,recoverCloseQueue,fetchCloseFacts} from '../convex/realtimeRevenue';
+import {configureRealtime,enqueueCloseEvent,claimCloseRefresh,failCloseRefresh,recoverCloseQueue,fetchCloseFacts,finishCloseRefresh,publishCloseRefresh as publishCloseRefreshAction} from '../convex/realtimeRevenue';
 import {evidenceChunk,evidenceComplete} from '../convex/revenueEvidence';
 import {recordIngestionReceipt,unifiedReport,unifiedHealthReport} from '../convex/unifiedRevenue';
-import {publishCloseRefresh,publishUnifiedRun} from './convex-harness';
+import {convexActionCtx,convexValue,publishCloseRefresh,publishUnifiedRun} from './convex-harness';
 import {deriveUnifiedSnapshot,UNIFIED_SOURCES} from '../convex/unifiedRevenueMath';
 import {summarizeMondayRows} from '../convex/mondayRevenueMath';
 
@@ -267,6 +267,53 @@ test('action-to-mutation publication keeps evidence, parity, and override reject
   const overrideResult=await publish(live.ctx,laterArgs);
   assert.equal(overrideResult.verified,false);
   assert.ok(overrideResult.issues.includes('reconciliation_evidence_invalid'));
+});
+
+test('Convex RPC serialization of rows and closeDays still publishes and rejects tampering',async()=>{
+  const date=chicagoDate();
+  const facts=[fact()],items=[item()];
+  const rows=reconcileMonday(items,facts,{},date),closeDays=deriveCloseDays(facts,date);
+  const rpcRows=convexValue(rows),rpcDays=convexValue(closeDays);
+  assert.notEqual(JSON.stringify(rows),JSON.stringify(rpcRows),'Convex RPC reorders Monday row keys');
+  assert.notEqual(JSON.stringify(closeDays),JSON.stringify(rpcDays),'Convex RPC reorders closeDays keys');
+  assert.equal(canonical(rows),canonical(rpcRows));
+  assert.equal(canonical(closeDays),canonical(rpcDays));
+  assert.equal(canonical({amountCents:1,date,extra:undefined}),canonical({date,amountCents:1}));
+
+  const s=store();await s.initialize();await call(configureRealtime,s.ctx,{...identity,mode:'live'});
+  const claim=await call(claimCloseRefresh,s.ctx);assert.ok(claim);
+  const startedAt=new Date().toISOString(),fetchedAt=new Date().toISOString();
+  let captured:any;
+  const ctx=convexActionCtx(s.ctx);
+  const originalMutation=ctx.runMutation;
+  ctx.runMutation=async(ref:any,args:any={})=>{
+    const serialized=convexValue(args);
+    if(serialized?.rowsDigest)captured=serialized;
+    return originalMutation(ref,args);
+  };
+  const published=await (publishCloseRefreshAction as any)._handler(ctx,{lease:claim.lease,version:claim.version,baselineId:claim.baselineId,facts,startedAt,fetchedAt});
+  assert.equal(published.verified,true);
+  assert.ok(captured?.rowsDigest);
+  assert.notEqual(JSON.stringify(captured.closeDays),JSON.stringify(closeDays));
+
+  await call(enqueueCloseEvent,s.ctx,event({eventId:'ev_tamperrows'}));
+  const rowsClaim=await call(claimCloseRefresh,s.ctx);assert.ok(rowsClaim);
+  let rowsArgs:any;
+  const rowsCtx=convexActionCtx(s.ctx);
+  rowsCtx.runMutation=async(_ref:any,args:any={})=>{rowsArgs=convexValue(args);return {captured:true};};
+  await (publishCloseRefreshAction as any)._handler(rowsCtx,{lease:rowsClaim.lease,version:rowsClaim.version,baselineId:rowsClaim.baselineId,facts,startedAt,fetchedAt});
+  rowsArgs.rows[0]={...rowsArgs.rows[0],grossCents:(rowsArgs.rows[0].grossCents??0)+1};
+  await assert.rejects(()=>call(finishCloseRefresh,s.ctx,rowsArgs),/reconciliation_parity_failed/);
+
+  await s.db.patch(s.state()._id,{leaseUntil:Date.now()-1});
+  await call(recoverCloseQueue,s.ctx);
+  const daysClaim=await call(claimCloseRefresh,s.ctx);assert.ok(daysClaim);
+  let daysArgs:any;
+  const daysCtx=convexActionCtx(s.ctx);
+  daysCtx.runMutation=async(_ref:any,args:any={})=>{daysArgs=convexValue(args);return {captured:true};};
+  await (publishCloseRefreshAction as any)._handler(daysCtx,{lease:daysClaim.lease,version:daysClaim.version,baselineId:daysClaim.baselineId,facts,startedAt,fetchedAt});
+  daysArgs.closeDays=daysArgs.closeDays.map((day:any,i:number)=>i===0?{...day,amountCents:day.amountCents+1}:day);
+  await assert.rejects(()=>call(finishCloseRefresh,s.ctx,daysArgs),/reconciliation_parity_failed/);
 });
 
 test('new wins for another creator do not invalidate reviewed payments for the same brand',()=>{

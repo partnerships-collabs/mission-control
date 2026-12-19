@@ -152,6 +152,7 @@ function time(fn:()=>void, n=5) {
 
 test('canonical serialization stays key-order independent',()=>{
   assert.equal(canonical({b:1,a:[true,{z:null,y:'x'}]}),'{"a":[true,{"y":"x","z":null}],"b":1}');
+  assert.equal(canonical({b:1,a:undefined,c:{z:undefined,y:'x'}}),'{"b":1,"c":{"y":"x"}}');
 });
 
 test('optimized reconciliation matches the reference matcher on edge-case brands, aliases, and overrides',()=>{
