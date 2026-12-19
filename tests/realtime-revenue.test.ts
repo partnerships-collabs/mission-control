@@ -3,13 +3,16 @@ import assert from 'node:assert/strict';
 import {execFileSync} from 'node:child_process';
 import {reconcileMonday,deriveCloseDays,assertOverrideEvidenceStable} from '../convex/reconcileMonday';
 import {chicagoDate,canonical} from '../convex/realtimeRevenueModel';
-import {configureRealtime,enqueueCloseEvent,claimCloseRefresh,finishCloseRefresh,failCloseRefresh,recoverCloseQueue,fetchCloseFacts} from '../convex/realtimeRevenue';
+import {configureRealtime,enqueueCloseEvent,claimCloseRefresh,failCloseRefresh,recoverCloseQueue,fetchCloseFacts} from '../convex/realtimeRevenue';
 import {evidenceChunk,evidenceComplete} from '../convex/revenueEvidence';
-import {recordUnifiedRunInternal,recordIngestionReceipt,unifiedReport,unifiedHealthReport} from '../convex/unifiedRevenue';
+import {recordIngestionReceipt,unifiedReport,unifiedHealthReport} from '../convex/unifiedRevenue';
+import {publishCloseRefresh,publishUnifiedRun} from './convex-harness';
 import {deriveUnifiedSnapshot,UNIFIED_SOURCES} from '../convex/unifiedRevenueMath';
 import {summarizeMondayRows} from '../convex/mondayRevenueMath';
 
 const call=(fn:any,ctx:any,args:any={})=>fn._handler(ctx,args);
+const publish=(ctx:any,args:any)=>publishUnifiedRun(ctx,args);
+const finishRefresh=(ctx:any,args:any)=>publishCloseRefresh(ctx,args);
 const fact=(values:any={})=>({id:'oppo_one',date_won:chicagoDate(),value:10000,value_currency:'USD',value_period:'one_time',lead_name:'Snap',note:'Snap x Creator',creators:[],...values});
 const item=(values:any={})=>({itemId:'1',name:'MSN x Creator',invoice:'1',paymentDate:chicagoDate(),periodDate:'',grossCents:10000,basis:'gross',updatedAt:'',state:'active',paid:true,impactLabel:false,impactRefs:[],closeNotes:'',supplemental:false,...values});
 const identity={organizationId:'orga_test',subscriptionId:'whsub_test'};
@@ -73,8 +76,8 @@ function store(){
     const derived=deriveUnifiedSnapshot(args,rows);for(const k of UNIFIED_SOURCES)args.sourceHealth[k].amountUsd=derived.sources[k];
     return args;
   }
-  async function refresh(facts=[fact()]){const claim=await call(claimCloseRefresh,ctx);assert.ok(claim);return call(finishCloseRefresh,ctx,{lease:claim.lease,version:claim.version,baselineId:claim.baselineId,facts,startedAt:new Date().toISOString(),fetchedAt:new Date().toISOString()});}
-  async function initialize(){await call(configureRealtime,ctx,{...identity,mode:'shadow'});const args=await seed();assert.equal((await call(recordUnifiedRunInternal,ctx,args)).published,true);await refresh();return args;}
+  async function refresh(facts=[fact()]){const claim=await call(claimCloseRefresh,ctx);assert.ok(claim);return finishRefresh(ctx,{lease:claim.lease,version:claim.version,baselineId:claim.baselineId,facts,startedAt:new Date().toISOString(),fetchedAt:new Date().toISOString()});}
+  async function initialize(){await call(configureRealtime,ctx,{...identity,mode:'shadow'});const args=await seed();assert.equal((await publish(ctx,args)).published,true);await refresh();return args;}
   return {ctx,db,table,state,seed,refresh,initialize};
 }
 
@@ -130,7 +133,7 @@ test('one worker, events during refresh trigger next pass, retries and stuck-job
   const s=store();await s.initialize();await call(configureRealtime,s.ctx,{...identity,mode:'live'});
   const claim=await call(claimCloseRefresh,s.ctx);assert.equal(await call(claimCloseRefresh,s.ctx),null);
   await call(enqueueCloseEvent,s.ctx,event());
-  await call(finishCloseRefresh,s.ctx,{...claim,facts:[fact()],startedAt:new Date().toISOString(),fetchedAt:new Date().toISOString()});
+  await finishRefresh(s.ctx,{...claim,facts:[fact()],startedAt:new Date().toISOString(),fetchedAt:new Date().toISOString()});
   assert.ok(s.state().requested>s.state().processed);assert.ok(s.state().scheduled);
   const next=await call(claimCloseRefresh,s.ctx);
   await call(failCloseRefresh,s.ctx,{lease:next.lease,rateLimited:true,retryAfter:180});
@@ -141,14 +144,14 @@ test('one worker, events during refresh trigger next pass, retries and stuck-job
 test('slow daily publication stages baseline; concurrent worker cannot overwrite it with mixed versions',async()=>{
   const s=store();await s.initialize();await call(configureRealtime,s.ctx,{...identity,mode:'live'});
   const claim=await call(claimCloseRefresh,s.ctx),before=(await unifiedReport(s.ctx))!.snapshot.datasetId;
-  const daily=await s.seed(1000);const staged=await call(recordUnifiedRunInternal,s.ctx,daily);assert.equal(staged.queued,true);assert.equal(staged.published,false);
-  const old=await call(finishCloseRefresh,s.ctx,{...claim,facts:[fact()],startedAt:new Date().toISOString(),fetchedAt:new Date().toISOString()});
+  const daily=await s.seed(1000);const staged=await publish(s.ctx,daily);assert.equal(staged.queued,true);assert.equal(staged.published,false);
+  const old=await finishRefresh(s.ctx,{...claim,facts:[fact()],startedAt:new Date().toISOString(),fetchedAt:new Date().toISOString()});
   assert.equal(old.superseded,true);assert.equal((await unifiedReport(s.ctx))!.snapshot.datasetId,before);
   await s.refresh([fact({value:33333})]);assert.equal((await unifiedReport(s.ctx))!.snapshot.sources.close,333.33);
 });
 test('failed daily affiliate capture does not stop Close or refresh old affiliate timestamps',async()=>{
   const s=store();const baseline=await s.initialize();await call(configureRealtime,s.ctx,{...identity,mode:'live'});await s.refresh();
-  const failed=await s.seed(1000);failed.sourceHealth.impact.status='failed';assert.equal((await call(recordUnifiedRunInternal,s.ctx,failed)).published,false);
+  const failed=await s.seed(1000);failed.sourceHealth.impact.status='failed';assert.equal((await publish(s.ctx,failed)).published,false);
   await call(enqueueCloseEvent,s.ctx,event());await s.refresh([fact({value:44444})]);
   const report=await unifiedReport(s.ctx);assert.equal(report!.snapshot.sources.close,444.44);assert.equal(report!.healthy,false);
   assert.equal(report!.snapshot.refresh!.allSourcesCurrent,false);assert.equal(report!.snapshot.sourceHealth.impact.lastDailyStatus,'failed');
@@ -173,10 +176,10 @@ test('invalid Close capture and expired lease preserve the publication; recovery
   const s=store();await s.initialize();await call(configureRealtime,s.ctx,{...identity,mode:'live'});
   const claim=await call(claimCloseRefresh,s.ctx),before=(await unifiedReport(s.ctx))!.snapshot.datasetId;
   const args={lease:claim.lease,version:claim.version,baselineId:claim.baselineId,facts:[fact({value_currency:'EUR'})],startedAt:new Date().toISOString(),fetchedAt:new Date().toISOString()};
-  await assert.rejects(()=>call(finishCloseRefresh,s.ctx,args),/invalid_close/);
+  await assert.rejects(()=>finishRefresh(s.ctx,args),/invalid_close/);
   assert.equal((await unifiedReport(s.ctx))!.snapshot.datasetId,before);
   await s.db.patch(s.state()._id,{leaseUntil:Date.now()-1});
-  assert.equal((await call(finishCloseRefresh,s.ctx,{...args,facts:[fact()]})).discarded,true);
+  assert.equal((await finishRefresh(s.ctx,{...args,facts:[fact()]})).discarded,true);
   await call(recoverCloseQueue,s.ctx);assert.ok(s.state().scheduled);
   const next=await call(claimCloseRefresh,s.ctx);assert.notEqual(next.lease,claim.lease);
 });
@@ -187,12 +190,84 @@ test('midnight Central rolls YTD and appends a month without freshly dating affi
   await call(recoverCloseQueue,s.ctx);assert.ok(s.state().scheduled);
   const claim=await call(claimCloseRefresh,s.ctx);assert.ok(claim);
   const now=new Date(Date.now()).toISOString();
-  await call(finishCloseRefresh,s.ctx,{lease:claim.lease,version:claim.version,baselineId:claim.baselineId,facts:[fact({date_won:oldDate})],startedAt:now,fetchedAt:now});
+  await finishRefresh(s.ctx,{lease:claim.lease,version:claim.version,baselineId:claim.baselineId,facts:[fact({date_won:oldDate})],startedAt:now,fetchedAt:now});
   const r=await unifiedReport(s.ctx);assert.equal(r!.snapshot.totalYtdUsd,0);assert.equal(r!.snapshot.sources.close,100);
   assert.equal(r!.snapshot.monthly.months.at(-1)!.month,`${nextYear}-01`);assert.equal(r!.snapshot.refresh!.kind,'calendar');
   assert.equal(r!.snapshot.sourceHealth.impact.fetchedAt,base.sourceHealth.impact.fetchedAt);assert.equal(r!.healthy,false);
 });
 
+
+test('action-to-mutation publication keeps evidence, parity, and override rejection paths',async()=>{
+  const s=store();
+  await call(configureRealtime,s.ctx,{...identity,mode:'shadow'});
+  const baseline=await s.seed();
+  const published=await publish(s.ctx,baseline);
+  assert.equal(published.published,true,JSON.stringify(published));
+
+  const missingTime=new Date(Date.now()+1000).toISOString();
+  const missing={...baseline,collectorRunId:crypto.randomUUID(),collectorStartedAt:missingTime,collectorCompletedAt:missingTime,evidenceId:crypto.randomUUID(),
+    sourceHealth:Object.fromEntries(Object.entries(baseline.sourceHealth).map(([k,v])=>[k,{...(v as any),fetchedAt:missingTime}]))};
+  s.table('revenue_monday_audits').find((audit:any)=>audit.auditId===baseline.mondayAuditId).fetchedAt=missingTime;
+  const missingResult=await publish(s.ctx,missing);
+  assert.equal(missingResult.verified,false);
+  assert.ok(missingResult.issues.includes('reconciliation_evidence_invalid'));
+
+  const mismatchTime=new Date(Date.now()+2000).toISOString();
+  const mismatch={...baseline,collectorRunId:crypto.randomUUID(),collectorStartedAt:mismatchTime,collectorCompletedAt:mismatchTime,
+    evidenceId:crypto.randomUUID(),sourceHealth:Object.fromEntries(Object.entries(baseline.sourceHealth).map(([k,v])=>[k,{...(v as any),fetchedAt:mismatchTime}]))};
+  s.table('revenue_monday_audits').find((audit:any)=>audit.auditId===baseline.mondayAuditId).fetchedAt=mismatchTime;
+  const mismatchResult=await publish(s.ctx,mismatch);
+  assert.equal(mismatchResult.verified,false);
+  assert.ok(mismatchResult.issues.includes('reconciliation_evidence_invalid'));
+
+  const parityStore=store();
+  await call(configureRealtime,parityStore.ctx,{...identity,mode:'shadow'});
+  const parity=await parityStore.seed();
+  parityStore.table('revenue_monday_chunks').find((chunk:any)=>chunk.auditId===parity.mondayAuditId).rows[0].disposition='review';
+  const parityResult=await publish(parityStore.ctx,parity);
+  assert.equal(parityResult.verified,false);
+  assert.ok(parityResult.issues.includes('reconciliation_evidence_invalid'));
+
+  const live=store();
+  await call(configureRealtime,live.ctx,{...identity,mode:'shadow'});
+  const time=new Date().toISOString(),date=chicagoDate();
+  const facts=[fact()],items=[item(),item({itemId:'2',name:'Snap x Creator',supplemental:true,closeNotes:'oppo_one',
+    override:{matches:true,disposition:'covered',source:'close',references:['oppo_one']}})];
+  const rows=reconcileMonday(items,facts,{},date),auditId=crypto.randomUUID();
+  await call(evidenceChunk,live.ctx,{auditId,kind:'monday',index:0,items,close:[]});
+  await call(evidenceChunk,live.ctx,{auditId,kind:'close',index:0,items:[],close:facts});
+  await call(evidenceComplete,live.ctx,{auditId,itemChunks:1,closeChunks:1,creatorAliases:{}});
+  await live.ctx.db.insert('revenue_monday_chunks',{auditId,index:0,rows});
+  await live.ctx.db.insert('revenue_monday_audits',{auditId,snapshotDate:date,fetchedAt:time,ruleVersion:'2026-09-18.msn-paid:test',summary:summarizeMondayRows(rows,date)});
+  const platformMonths=[];
+  for(let y=2020;y<=Number(date.slice(0,4));y++)for(let m=1;m<=12;m++){const month=`${y}-${String(m).padStart(2,'0')}`;if(month<=date.slice(0,7))platformMonths.push({month,impactCents:100,redventuresCents:1,adsbymoneyCents:2});}
+  const args:any={collectorRunId:crypto.randomUUID(),snapshotDate:date,collectorStartedAt:time,collectorCompletedAt:time,mode:'publish',goalUsd:25000000,mondayAuditId:auditId,evidenceId:auditId,closeDays:deriveCloseDays(facts,date),platformMonths,
+    sourceHealth:Object.fromEntries(UNIFIED_SOURCES.map(k=>[k,{status:'success',amountUsd:0,reused:false,fetchedAt:time}]))};
+  const derived=deriveUnifiedSnapshot(args,rows);for(const k of UNIFIED_SOURCES)args.sourceHealth[k].amountUsd=derived.sources[k];
+  assert.equal((await publish(live.ctx,args)).published,true);
+  await live.refresh();
+  await call(configureRealtime,live.ctx,{...identity,mode:'live'});
+  const claim=await call(claimCloseRefresh,live.ctx);assert.ok(claim);
+  await assert.rejects(()=>finishRefresh(live.ctx,{lease:claim.lease,version:claim.version,baselineId:claim.baselineId,
+    facts:[fact({value:20000})],startedAt:new Date().toISOString(),fetchedAt:new Date().toISOString()}),/requires_review/);
+
+  const laterTime=new Date(Date.now()+4000).toISOString();
+  const laterFacts=[fact()],laterItems=[item(),item({itemId:'2',name:'Snap x Creator',supplemental:true,closeNotes:'oppo_one',
+    override:{matches:true,disposition:'covered',source:'close',references:['oppo_one']}})];
+  const laterRows=reconcileMonday(laterItems,laterFacts,{},date),laterAudit=crypto.randomUUID();
+  await call(evidenceChunk,live.ctx,{auditId:laterAudit,kind:'monday',index:0,items:laterItems,close:[]});
+  await call(evidenceChunk,live.ctx,{auditId:laterAudit,kind:'close',index:0,items:[],close:laterFacts});
+  await call(evidenceComplete,live.ctx,{auditId:laterAudit,itemChunks:1,closeChunks:1,creatorAliases:{}});
+  await live.ctx.db.insert('revenue_monday_chunks',{auditId:laterAudit,index:0,rows:laterRows});
+  await live.ctx.db.insert('revenue_monday_audits',{auditId:laterAudit,snapshotDate:date,fetchedAt:laterTime,ruleVersion:'2026-09-18.msn-paid:test',summary:summarizeMondayRows(laterRows,date)});
+  const laterArgs:any={...args,collectorRunId:crypto.randomUUID(),collectorStartedAt:laterTime,collectorCompletedAt:laterTime,mondayAuditId:laterAudit,evidenceId:laterAudit,
+    sourceHealth:Object.fromEntries(UNIFIED_SOURCES.map(k=>[k,{status:'success',amountUsd:args.sourceHealth[k].amountUsd,reused:false,fetchedAt:laterTime}]))};
+  const baselineClose=live.table('revenue_reconciliation_chunks').find((chunk:any)=>chunk.auditId===auditId&&chunk.kind==='close');
+  baselineClose.close[0]={...baselineClose.close[0],value:1};
+  const overrideResult=await publish(live.ctx,laterArgs);
+  assert.equal(overrideResult.verified,false);
+  assert.ok(overrideResult.issues.includes('reconciliation_evidence_invalid'));
+});
 
 test('new wins for another creator do not invalidate reviewed payments for the same brand',()=>{
   const reviewed=item({name:'Book Bolt x Charlie Chang',override:{matches:true,disposition:'included',references:['reviewed invoice']}});

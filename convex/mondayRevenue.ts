@@ -1,6 +1,8 @@
 import { v } from 'convex/values';
 import { internalMutation, internalQuery } from './_generated/server';
 
+const CHUNK_PAGE_LIMIT=8;
+
 import { mondayRowValidator, mondaySummaryValidator, summarizeMondayRows } from './mondayRevenueMath';
 
 export const recordChunkInternal = internalMutation({
@@ -37,6 +39,31 @@ export const completeAuditInternal = internalMutation({
     if (Object.entries(summary).some(([k,v]) => args.summary[k as keyof typeof summary] !== v)) throw new Error('Audit total mismatch');
     await ctx.db.insert('revenue_monday_audits', {...args, summary, receivedAt:Date.now()});
     return {summary};
+  },
+});
+
+export const mondayAuditInternal = internalQuery({
+  args: { auditId: v.string() },
+  handler: async (ctx, args) => {
+    const audit = await ctx.db.query('revenue_monday_audits').withIndex('by_audit', q => q.eq('auditId', args.auditId)).unique();
+    if (!audit) return null;
+    return {auditId:audit.auditId, snapshotDate:audit.snapshotDate, fetchedAt:audit.fetchedAt, ruleVersion:audit.ruleVersion,
+      digest:audit.digest, totalRows:audit.summary.totalRows, summary:audit.summary};
+  },
+});
+
+export const mondayChunkPageInternal = internalQuery({
+  args: { auditId: v.string(), startIndex: v.number(), limit: v.number() },
+  handler: async (ctx, args) => {
+    if (!Number.isSafeInteger(args.startIndex) || args.startIndex < 0 || !Number.isSafeInteger(args.limit)
+      || args.limit < 1 || args.limit > CHUNK_PAGE_LIMIT) throw new Error('Invalid chunk page');
+    const chunks = [];
+    for (let index = args.startIndex; index < args.startIndex + args.limit; index++) {
+      const chunk = await ctx.db.query('revenue_monday_chunks').withIndex('by_audit_chunk', q => q.eq('auditId', args.auditId).eq('index', index)).unique();
+      if (!chunk) break;
+      chunks.push({index:chunk.index, rows:chunk.rows});
+    }
+    return chunks;
   },
 });
 

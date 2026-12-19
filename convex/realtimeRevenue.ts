@@ -4,10 +4,10 @@ import type {MutationCtx,QueryCtx} from './_generated/server';
 import type {Doc} from './_generated/dataModel';
 import {internal} from './_generated/api';
 import {chicagoDate,closeFact,transactionUuid,type CloseFact} from './realtimeRevenueModel';
-import {readEvidence} from './revenueEvidence';
 import {assertOverrideEvidenceStable,deriveCloseDays,reconcileMonday} from './reconcileMonday';
 import {deriveUnifiedSnapshot,UNIFIED_SOURCES} from './unifiedRevenueMath';
-import {summarizeMondayRows} from './mondayRevenueMath';
+import {mondayRowValidator,summarizeMondayRows,type MondayRow} from './mondayRevenueMath';
+import {loadEvidencePages} from './revenueChunkLoad';
 
 export const realtimeState=(ctx:Pick<QueryCtx,'db'>|Pick<MutationCtx,'db'>)=>ctx.db.query('revenue_realtime').withIndex('by_key',q=>q.eq('key','active')).unique();
 export async function scheduleRefresh(ctx:MutationCtx,delay=10000){
@@ -92,7 +92,23 @@ export async function fetchCloseFacts(key:string,request:typeof fetch=fetch,orga
   throw Error('Close capture exceeds safety limit.');
 }
 
-export const finishCloseRefresh=internalMutation({args:{lease:v.string(),version:v.number(),baselineId:v.id('revenue_unified_runs'),facts:v.array(closeFact),startedAt:v.string(),fetchedAt:v.string()},handler:async(ctx,a)=>{
+export const closeRefreshBaselineInternal=internalQuery({args:{baselineId:v.id('revenue_unified_runs')},handler:async(ctx,a)=>{
+  const baseline=await ctx.db.get(a.baselineId);
+  if(!baseline?.verified||!baseline.evidenceId||!baseline.snapshot)return null;
+  const evidence=await ctx.db.query('revenue_reconciliation').withIndex('by_audit',q=>q.eq('auditId',baseline.evidenceId!)).unique();
+  const audit=baseline.mondayAuditId?await ctx.db.query('revenue_monday_audits').withIndex('by_audit',q=>q.eq('auditId',baseline.mondayAuditId!)).unique():null;
+  if(!evidence||!audit)return null;
+  return {evidenceId:baseline.evidenceId,itemChunks:evidence.itemChunks,closeChunks:evidence.closeChunks,creatorAliases:evidence.creatorAliases,
+    auditId:audit.auditId,ruleVersion:audit.ruleVersion,impactEvidenceCount:audit.impactEvidenceCount??0,msnFetchedAt:baseline.sourceHealth.msn.fetchedAt};
+}});
+
+async function rowsDigest(rows:MondayRow[]){
+  return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(rows))))).map(n=>n.toString(16).padStart(2,'0')).join('');
+}
+
+export const finishCloseRefresh=internalMutation({args:{lease:v.string(),version:v.number(),baselineId:v.id('revenue_unified_runs'),facts:v.array(closeFact),
+  startedAt:v.string(),fetchedAt:v.string(),rows:v.array(mondayRowValidator),closeDays:v.array(v.object({date:v.string(),amountCents:v.number()})),
+  evidenceId:v.string(),rowsDigest:v.string()},handler:async(ctx,a)=>{
   const s=await realtimeState(ctx);
   if(!s||s.mode==='off'||s.lease!==a.lease||(s.leaseUntil??0)<Date.now())return {discarded:true};
   // A baseline change invalidates the capture. New events retain their pending
@@ -102,9 +118,12 @@ export const finishCloseRefresh=internalMutation({args:{lease:v.string(),version
   }
   const baseline=await ctx.db.get(a.baselineId);
   if(!baseline?.verified||!baseline.evidenceId||!baseline.snapshot)throw Error('baseline_unavailable');
-  const evidence=await readEvidence(ctx,baseline.evidenceId),date=chicagoDate();
-  assertOverrideEvidenceStable(evidence.items,a.facts,evidence.close,evidence.creatorAliases);
-  const rows=reconcileMonday(evidence.items,a.facts,evidence.creatorAliases,date);
+  if(baseline.evidenceId!==a.evidenceId)throw Error('stale_baseline');
+  const date=chicagoDate();
+  const closeDays=deriveCloseDays(a.facts,date);
+  if(JSON.stringify(closeDays)!==JSON.stringify(a.closeDays))throw Error('reconciliation_parity_failed');
+  if(await rowsDigest(a.rows as MondayRow[])!==a.rowsDigest)throw Error('reconciliation_parity_failed');
+  const rows=a.rows as MondayRow[];
   const platformMonths=[...baseline.platformMonths];
   let month=platformMonths.at(-1)!.month;
   while(month<date.slice(0,7)){const[y,m]=month.split('-').map(Number);month=`${m===12?y+1:y}-${String(m===12?1:m+1).padStart(2,'0')}`;platformMonths.push({month,impactCents:0,redventuresCents:0,adsbymoneyCents:0});}
@@ -112,14 +131,14 @@ export const finishCloseRefresh=internalMutation({args:{lease:v.string(),version
   for(const key of UNIFIED_SOURCES)sourceHealth[key]={...sourceHealth[key],reused:key!=='close'};
   const input={collectorRunId:transactionUuid(),snapshotDate:date,collectorStartedAt:a.startedAt,collectorCompletedAt:a.fetchedAt,
     mode:s.mode==='live'?'publish' as const:'shadow' as const,goalUsd:baseline.goalUsd,sourceHealth,
-    closeDays:deriveCloseDays(a.facts,date),platformMonths,evidenceId:baseline.evidenceId,mondayAuditId:transactionUuid()};
+    closeDays,platformMonths,evidenceId:baseline.evidenceId,mondayAuditId:transactionUuid()};
   const derived=deriveUnifiedSnapshot(input,rows);
   sourceHealth.close={status:'success',reused:false,fetchedAt:a.fetchedAt,amountUsd:derived.sources.close};
   for(const key of ['msn','monday_affiliates']as const)sourceHealth[key].amountUsd=derived.sources[key];
   const fetchedAt=baseline.sourceHealth.msn.fetchedAt;
   const baselineAudit=await ctx.db.query('revenue_monday_audits').withIndex('by_audit',q=>q.eq('auditId',baseline.mondayAuditId!)).unique();
   if(!baselineAudit)throw Error('baseline_audit_unavailable');
-  const digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(rows))))).map(n=>n.toString(16).padStart(2,'0')).join('');
+  const digest=a.rowsDigest;
   for(let i=0;i<a.facts.length;i+=100)await ctx.db.insert('revenue_close_captures',{runId:input.collectorRunId,index:i/100,facts:a.facts.slice(i,i+100)});
   for(let i=0;i<rows.length;i+=100)await ctx.db.insert('revenue_monday_chunks',{auditId:input.mondayAuditId,index:i/100,rows:rows.slice(i,i+100) as Doc<'revenue_monday_chunks'>['rows']});
   await ctx.db.insert('revenue_monday_audits',{auditId:input.mondayAuditId,snapshotDate:date,fetchedAt,
@@ -145,12 +164,23 @@ export const failCloseRefresh=internalMutation({args:{lease:v.string(),rateLimit
     error:a.rateLimited?'Close rate limit reached.':'Close refresh failed; retaining last published values.'});
   await scheduleRefresh(ctx,delay);
 }});
+export const publishCloseRefresh=internalAction({args:{lease:v.string(),version:v.number(),baselineId:v.id('revenue_unified_runs'),facts:v.array(closeFact),startedAt:v.string(),fetchedAt:v.string()},handler:async(ctx,a):Promise<unknown>=>{
+  const baseline=await ctx.runQuery(internal.revenue.closeRefreshBaselineInternal,{baselineId:a.baselineId}) as {evidenceId:string;itemChunks:number;closeChunks:number;creatorAliases:Record<string,string>}|null;
+  if(!baseline)throw Error('baseline_unavailable');
+  const evidence=await loadEvidencePages(ctx,baseline.evidenceId,baseline.itemChunks,baseline.closeChunks);
+  const date=chicagoDate();
+  assertOverrideEvidenceStable(evidence.items,a.facts,evidence.close,baseline.creatorAliases);
+  const rows=reconcileMonday(evidence.items,a.facts,baseline.creatorAliases,date);
+  const closeDays=deriveCloseDays(a.facts,date);
+  return await ctx.runMutation(internal.revenue.finishCloseRefresh,{lease:a.lease,version:a.version,baselineId:a.baselineId,facts:a.facts,
+    startedAt:a.startedAt,fetchedAt:a.fetchedAt,rows:rows as Doc<'revenue_monday_chunks'>['rows'],closeDays,evidenceId:baseline.evidenceId,rowsDigest:await rowsDigest(rows)});
+}});
 export const refreshCloseRealtime=internalAction({args:{},handler:async(ctx):Promise<unknown>=>{
   const claim=await ctx.runMutation(internal.revenue.claimCloseRefresh,{});if(!claim)return {skipped:true};
   try{
     const startedAt=new Date().toISOString();
     const facts=await fetchCloseFacts(process.env.CLOSE_API_KEY??'',fetch,claim.organizationId);
-    return await ctx.runMutation(internal.revenue.finishCloseRefresh,{lease:claim.lease,version:claim.version,baselineId:claim.baselineId,facts,startedAt,fetchedAt:new Date().toISOString()});
+    return await ctx.runAction(internal.revenue.publishCloseRefresh,{lease:claim.lease,version:claim.version,baselineId:claim.baselineId,facts,startedAt,fetchedAt:new Date().toISOString()});
   }catch(error){
     const e=error as Error&{retryAfter?:number};
     await ctx.runMutation(internal.revenue.failCloseRefresh,{lease:claim.lease,rateLimited:e.message==='Close rate limit reached.',...(e.retryAfter?{retryAfter:e.retryAfter}:{})});

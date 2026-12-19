@@ -1,13 +1,15 @@
-import { internalMutation } from './_generated/server';
+import { internalAction, internalMutation, internalQuery } from './_generated/server';
 import {v} from 'convex/values';
-import type { QueryCtx, MutationCtx } from './_generated/server';
-import { unifiedRunFields } from './unifiedRevenueModel';
+import type { QueryCtx, MutationCtx, ActionCtx } from './_generated/server';
+import { internal } from './_generated/api';
+import { unifiedRunFields, unifiedSnapshotValidator } from './unifiedRevenueModel';
 import { evaluateUnifiedAttempt, UNIFIED_SOURCES } from './unifiedRevenueMath';
 import { revenueScheduleHealth, revenueSourceFreshness, safeRevenueSourceError } from './revenueMath';
-import {readEvidence} from './revenueEvidence';
 import {assertOverrideEvidenceStable,deriveCloseDays,reconcileMonday} from './reconcileMonday';
 import {realtimeState,scheduleRefresh} from './realtimeRevenue';
 import {chicagoDate} from './realtimeRevenueModel';
+import {loadEvidencePages,loadMondayRows} from './revenueChunkLoad';
+import type {MondayRow} from './mondayRevenueMath';
 
 type ReadCtx = Pick<QueryCtx,'db'> | Pick<MutationCtx,'db'>;
 // Separate transactions from publication: a rejected/rolled-back mutation must
@@ -47,16 +49,110 @@ function canonical(value:unknown):string {
   return JSON.stringify(value);
 }
 
-export const recordUnifiedRunInternal = internalMutation({
-  args:unifiedRunFields,
+const unifiedPublishVerification=v.object({
+  evidenceInvalid:v.boolean(),
+  evaluatedIssues:v.array(v.string()),
+  snapshot:v.optional(unifiedSnapshotValidator),
+  auditDigest:v.optional(v.string()),
+  auditTotalRows:v.optional(v.number()),
+  evidenceItemChunks:v.optional(v.number()),
+  evidenceCloseChunks:v.optional(v.number()),
+  baselineId:v.optional(v.id('revenue_unified_runs')),
+  priorEvidenceId:v.optional(v.string()),
+});
+const emptyVerification={evidenceInvalid:false,evaluatedIssues:[] as string[]};
+
+function sanitizeSourceHealth(sourceHealth:any){
+  const next={...sourceHealth};
+  for (const key of UNIFIED_SOURCES) {
+    const {error,...health}=next[key];
+    const safe=safeRevenueSourceError(error);
+    next[key]={...health,...(safe?{error:safe}:{})};
+  }
+  return next;
+}
+
+export const unifiedPublishLookup=internalQuery({
+  args:{collectorRunId:v.string(),mondayAuditId:v.optional(v.string()),evidenceId:v.optional(v.string())},
   handler:async(ctx,args)=>{
-    const sourceHealth = {...args.sourceHealth};
-    for (const key of UNIFIED_SOURCES) {
-      const {error,...health}=sourceHealth[key];
-      const safe=safeRevenueSourceError(error);
-      sourceHealth[key]={...health,...(safe?{error:safe}:{})};
+    const existing=await ctx.db.query('revenue_unified_runs').withIndex('by_run',q=>q.eq('collectorRunId',args.collectorRunId)).unique();
+    if(existing)return {existing:true as const};
+    const audit=args.mondayAuditId?await ctx.db.query('revenue_monday_audits').withIndex('by_audit',q=>q.eq('auditId',args.mondayAuditId!)).unique():null;
+    const evidence=args.evidenceId?await ctx.db.query('revenue_reconciliation').withIndex('by_audit',q=>q.eq('auditId',args.evidenceId!)).unique():null;
+    const realtime=await realtimeState(ctx);
+    const baseline=realtime?.baselineId?await ctx.db.get(realtime.baselineId):null;
+    return {existing:false as const,
+      audit:audit?{auditId:audit.auditId,snapshotDate:audit.snapshotDate,fetchedAt:audit.fetchedAt,ruleVersion:audit.ruleVersion,digest:audit.digest,totalRows:audit.summary.totalRows}:null,
+      evidence:evidence?{itemChunks:evidence.itemChunks,closeChunks:evidence.closeChunks,creatorAliases:evidence.creatorAliases}:null,
+      baselineId:realtime?.baselineId??null,priorEvidenceId:baseline?.evidenceId??null};
+  },
+});
+
+async function verifyUnifiedPublication(ctx:Pick<ActionCtx,'runQuery'>,args:{
+  collectorRunId:string;snapshotDate:string;collectorStartedAt:string;collectorCompletedAt:string;
+  mode:'shadow'|'publish';goalUsd:number;sourceHealth:any;mondayAuditId?:string;evidenceId?:string;
+  closeDays:Array<{date:string;amountCents:number}>;platformMonths:Array<{month:string;impactCents:number;redventuresCents:number;adsbymoneyCents:number}>;
+},lookup:{audit:{auditId:string;digest:string;totalRows:number}|null;evidence:{itemChunks:number;closeChunks:number;creatorAliases:Record<string,string>}|null;baselineId:any;priorEvidenceId:string|null}){
+  const sourceHealth=sanitizeSourceHealth(args.sourceHealth);
+  const input={...args,sourceHealth};
+  const mondayRows=lookup.audit?await loadMondayRows(ctx,lookup.audit.auditId,lookup.audit.totalRows):[];
+  const evaluated=evaluateUnifiedAttempt(input,mondayRows,Date.now());
+  let evidenceInvalid=false;
+  if(args.evidenceId){
+    try{
+      if(args.evidenceId!==args.mondayAuditId)throw Error('evidence_audit_mismatch');
+      if(!lookup.evidence)throw Error('evidence_missing');
+      const evidence=await loadEvidencePages(ctx,args.evidenceId,lookup.evidence.itemChunks,lookup.evidence.closeChunks);
+      if(lookup.priorEvidenceId){
+        const priorManifest=await ctx.runQuery(internal.revenue.evidenceManifestInternal,{auditId:lookup.priorEvidenceId});
+        if(!priorManifest)throw Error('evidence_missing');
+        const previous=await loadEvidencePages(ctx,lookup.priorEvidenceId,priorManifest.itemChunks,priorManifest.closeChunks);
+        assertOverrideEvidenceStable(evidence.items,evidence.close,previous.close,lookup.evidence.creatorAliases);
+      }
+      const rows=reconcileMonday(evidence.items,evidence.close,lookup.evidence.creatorAliases,args.snapshotDate);
+      if(canonical(rows)!==canonical(mondayRows)||canonical(deriveCloseDays(evidence.close,args.snapshotDate))!==canonical(args.closeDays))throw Error('reconciliation_parity_failed');
+    }catch{evidenceInvalid=true;}
+  }
+  return {evidenceInvalid,evaluatedIssues:evaluated.issues,snapshot:evaluated.snapshot,
+    auditDigest:lookup.audit?.digest,auditTotalRows:lookup.audit?.totalRows,
+    evidenceItemChunks:lookup.evidence?.itemChunks,evidenceCloseChunks:lookup.evidence?.closeChunks,
+    baselineId:lookup.baselineId??undefined,priorEvidenceId:lookup.priorEvidenceId??undefined};
+}
+
+export const recordUnifiedRun=internalAction({
+  args:unifiedRunFields,
+  handler:async(ctx,args):Promise<{runId:string;verified:boolean;published:boolean;queued:boolean;issues:string[];totalYtdUsd:number|null;totalAllTimeUsd:number|null}>=>{
+    let lookup=await ctx.runQuery(internal.revenue.unifiedPublishLookup,{collectorRunId:args.collectorRunId,mondayAuditId:args.mondayAuditId,evidenceId:args.evidenceId});
+    if(lookup.existing)return await ctx.runMutation(internal.revenue.recordUnifiedRunInternal,{...args,verification:emptyVerification});
+    for(let attempt=0;attempt<3;attempt++){
+      const verification=await verifyUnifiedPublication(ctx,args as any,lookup as any);
+      try{
+        return await ctx.runMutation(internal.revenue.recordUnifiedRunInternal,{...args,verification:{
+          evidenceInvalid:verification.evidenceInvalid,evaluatedIssues:verification.evaluatedIssues,
+          ...(verification.snapshot?{snapshot:verification.snapshot}:{}),
+          ...(verification.auditDigest?{auditDigest:verification.auditDigest}:{}),
+          ...(verification.auditTotalRows!==undefined?{auditTotalRows:verification.auditTotalRows}:{}),
+          ...(verification.evidenceItemChunks!==undefined?{evidenceItemChunks:verification.evidenceItemChunks}:{}),
+          ...(verification.evidenceCloseChunks!==undefined?{evidenceCloseChunks:verification.evidenceCloseChunks}:{}),
+          ...(verification.baselineId?{baselineId:verification.baselineId}:{}),
+          ...(verification.priorEvidenceId?{priorEvidenceId:verification.priorEvidenceId}:{}),
+        }});
+      }catch(error){
+        if(!(error instanceof Error)||error.message!=='stale_baseline'||attempt===2)throw error;
+        lookup=await ctx.runQuery(internal.revenue.unifiedPublishLookup,{collectorRunId:args.collectorRunId,mondayAuditId:args.mondayAuditId,evidenceId:args.evidenceId});
+        if(lookup.existing)return await ctx.runMutation(internal.revenue.recordUnifiedRunInternal,{...args,verification:emptyVerification});
+      }
     }
-    const input={...args,sourceHealth};
+    throw Error('stale_baseline');
+  },
+});
+
+export const recordUnifiedRunInternal = internalMutation({
+  args:{...unifiedRunFields,verification:unifiedPublishVerification},
+  handler:async(ctx,args)=>{
+    const {verification,...runArgs}=args;
+    const sourceHealth=sanitizeSourceHealth(runArgs.sourceHealth);
+    const input={...runArgs,sourceHealth};
     const existing=await ctx.db.query('revenue_unified_runs').withIndex('by_run',q=>q.eq('collectorRunId',args.collectorRunId)).unique();
     if (existing) {
       const prior=Object.fromEntries(Object.keys(unifiedRunFields).filter(k=>k in existing).map(k=>[k,existing[k as keyof typeof existing]]));
@@ -67,18 +163,18 @@ export const recordUnifiedRunInternal = internalMutation({
     }
     const receivedAt=Date.now();
     const audit=args.mondayAuditId?await ctx.db.query('revenue_monday_audits').withIndex('by_audit',q=>q.eq('auditId',args.mondayAuditId!)).unique():null;
-    const chunks=audit?await ctx.db.query('revenue_monday_chunks').withIndex('by_audit_chunk',q=>q.eq('auditId',audit.auditId)).collect():[];
-    const result=evaluateUnifiedAttempt(input,chunks.flatMap(c=>c.rows),receivedAt);
+    const result={issues:[...verification.evaluatedIssues],snapshot:verification.snapshot};
     const realtime=await realtimeState(ctx);
     if(args.evidenceId){
-      try{
-        if(args.evidenceId!==args.mondayAuditId)throw Error('evidence_audit_mismatch');
-        const evidence=await readEvidence(ctx,args.evidenceId);
-        const prior=realtime?.baselineId?await ctx.db.get(realtime.baselineId):null;
-        if(prior?.evidenceId){const previous=await readEvidence(ctx,prior.evidenceId);assertOverrideEvidenceStable(evidence.items,evidence.close,previous.close,evidence.creatorAliases);}
-        const rows=reconcileMonday(evidence.items,evidence.close,evidence.creatorAliases,args.snapshotDate);
-        if(canonical(rows)!==canonical(chunks.flatMap(c=>c.rows))||canonical(deriveCloseDays(evidence.close,args.snapshotDate))!==canonical(args.closeDays))throw Error('reconciliation_parity_failed');
-      }catch{result.issues.push('reconciliation_evidence_invalid');}
+      const prior=realtime?.baselineId?await ctx.db.get(realtime.baselineId):null;
+      if((realtime?.baselineId??null)!==(verification.baselineId??null)||(prior?.evidenceId??null)!==(verification.priorEvidenceId??null))throw Error('stale_baseline');
+      const manifest=await ctx.db.query('revenue_reconciliation').withIndex('by_audit',q=>q.eq('auditId',args.evidenceId!)).unique();
+      if(verification.evidenceInvalid||!manifest||manifest.itemChunks!==verification.evidenceItemChunks||manifest.closeChunks!==verification.evidenceCloseChunks)
+        result.issues.push('reconciliation_evidence_invalid');
+    }
+    if(audit&&(audit.digest!==verification.auditDigest||audit.summary.totalRows!==verification.auditTotalRows)){
+      if(args.evidenceId&&!result.issues.includes('reconciliation_evidence_invalid'))result.issues.push('reconciliation_evidence_invalid');
+      else if(!args.evidenceId)result.issues.push('monday_audit_mismatch');
     }
     const completeCapture=UNIFIED_SOURCES.every(k=>sourceHealth[k].status==='success');
     if ((audit || completeCapture) && (!audit || audit.snapshotDate!==args.snapshotDate || !audit.ruleVersion.startsWith('2026-09-18.msn-paid:')

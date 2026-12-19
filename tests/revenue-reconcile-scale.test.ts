@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {performance} from 'node:perf_hooks';
-import {reconcileMonday,deriveCloseDays,assertOverrideEvidenceStable} from '../convex/reconcileMonday';
+import {reconcileMonday,deriveCloseDays,assertOverrideEvidenceStable,inspectCloseBrandIndex} from '../convex/reconcileMonday';
 import {canonical,normalized,validDate,type CloseFact,type ReconciliationFact} from '../convex/realtimeRevenueModel';
 import {summarizeMondayRows,type MondayRow} from '../convex/mondayRevenueMath';
 
@@ -202,6 +202,74 @@ test('production-scale reconciliation stays equivalent to the reference and insi
   const elapsed=time(hotPath);
   console.log(`3500x1600 mutation hot path median ${elapsed.toFixed(1)}ms`);
   assert.ok(elapsed<150,`expected mutation CPU work under 150ms, got ${elapsed.toFixed(1)}ms`);
+});
+
+test('non-ASCII Close leads keep the brand index active and match the reference matcher',()=>{
+  const asciiFacts:CloseFact[]=Array.from({length:40},(_,i)=>fact({
+    id:`oppo_ascii_${i}`,lead_name:i%2===0?'Snap Inc':'Coursera',note:i%2===0?'Snap x Creator One':'Coursera campaign',
+    creators:i%2===0?['Creator One']:[],
+  }));
+  const unicodeFacts:CloseFact[]=[
+    fact({id:'oppo_unicode_1',lead_name:'Snap™ Café',note:'Snap™ Café x Creator One',creators:['Creator One']}),
+    fact({id:'oppo_unicode_2',lead_name:'München Media',note:'München Media x Judd Albring',creators:['Judd Albring']}),
+    fact({id:'oppo_unicode_3',lead_name:'São Paulo Ads',note:'São Paulo Ads campaign'}),
+    fact({id:'oppo_unicode_4',lead_name:'東京 Studio',note:'東京 Studio x Creator One',creators:['Creator One']}),
+    fact({id:'oppo_unicode_5',lead_name:'Café Public',note:'Café Public x CC',creators:['CC']}),
+    fact({id:'oppo_unicode_6',lead_name:'Naïve Brand',note:'Naïve Brand offer'}),
+  ];
+  const facts=[...asciiFacts,...unicodeFacts];
+  const items:ReconciliationFact[]=[
+    item({itemId:'1',name:'Snap x Creator One',supplemental:true}),
+    item({itemId:'2',name:'Coursera x Creator One',supplemental:true}),
+    item({itemId:'3',name:'München Media x Judd Albring',supplemental:true}),
+    item({itemId:'4',name:'Café Public x CC',supplemental:true}),
+    item({itemId:'5',name:'Snap x Creator One',closeNotes:'oppo_unicode_1',supplemental:true}),
+    item({itemId:'6',name:'Book Bolt x Charlie Chang',supplemental:true,override:{matches:true,disposition:'included',references:['reviewed invoice']}}),
+  ];
+  assert.deepEqual(reconcileMonday(items,facts,ALIASES,DATE),referenceReconcileMonday(items,facts,ALIASES,DATE));
+  const prior=facts.map(row=>({...row}));
+  assert.doesNotThrow(()=>assertOverrideEvidenceStable(items,facts,prior,ALIASES));
+  assert.doesNotThrow(()=>referenceAssertOverrideEvidenceStable(items,facts,prior,ALIASES));
+  const changed=[...facts,fact({id:'oppo_new_snap',lead_name:'Snap™ Extra',note:'Snap™ Extra x Creator One',creators:['Creator One']})];
+  const optimizedThrows=(()=>{try{assertOverrideEvidenceStable(items,changed,prior,ALIASES);return false;}catch{return true;}})();
+  const referenceThrows=(()=>{try{referenceAssertOverrideEvidenceStable(items,changed,prior,ALIASES);return false;}catch{return true;}})();
+  assert.equal(optimizedThrows,referenceThrows);
+
+  const index=inspectCloseBrandIndex(facts,ALIASES);
+  assert.equal(index.total,46);
+  assert.equal(index.nonAscii,6);
+  assert.equal(index.ascii,40);
+  const snapCandidates=index.candidateIndexes('Snap');
+  assert.ok(snapCandidates.length<facts.length,'ASCII brand lookup must not fall back to a full Close scan');
+  assert.ok(unicodeFacts.every(row=>snapCandidates.includes(facts.findIndex(factRow=>factRow.id===row.id))),
+    'non-ASCII Close leads stay in the candidate scan set');
+  const munich=index.candidateIndexes('München Media');
+  assert.ok(munich.length<facts.length,'non-ASCII brand lookup still uses normalized ASCII hits plus the Unicode scan set');
+  assert.equal(reconcileMonday([item({itemId:'1',name:'Snap x Creator One',supplemental:true})],facts,ALIASES,DATE)[0].disposition,
+    referenceReconcileMonday([item({itemId:'1',name:'Snap x Creator One',supplemental:true})],facts,ALIASES,DATE)[0].disposition);
+});
+
+test('production-scale mixed ASCII and non-ASCII Close leads stay equivalent to the reference matcher',()=>{
+  const {items,facts}=scaleFixture(3500,1600,400);
+  for(let i=0;i<6;i++){
+    facts[i]={...facts[i],lead_name:`${facts[i].lead_name}™`,note:`${facts[i].note} café`};
+  }
+  const expected=referenceReconcileMonday(items,facts,ALIASES,DATE);
+  assert.deepEqual(reconcileMonday(items,facts,ALIASES,DATE),expected);
+  const index=inspectCloseBrandIndex(facts,ALIASES);
+  assert.equal(index.nonAscii,6);
+  assert.ok(index.candidateIndexes('Partner 1 Holdings').length<facts.length);
+  const prior=facts.map(row=>({...row}));
+  assert.doesNotThrow(()=>assertOverrideEvidenceStable(items,facts,prior,ALIASES));
+  const hotPath=()=>{
+    assertOverrideEvidenceStable(items,facts,prior,ALIASES);
+    const rows=reconcileMonday(items,facts,ALIASES,DATE);
+    if(canonical(rows)!==canonical(expected))throw Error('parity');
+    canonical(deriveCloseDays(facts,DATE));
+  };
+  const elapsed=time(hotPath);
+  console.log(`3500x1600 mixed-script hot path median ${elapsed.toFixed(1)}ms`);
+  assert.ok(elapsed<150,`expected mixed-script reconciliation under 150ms, got ${elapsed.toFixed(1)}ms`);
 });
 
 test('double-scale reconciliation keeps headroom under the Convex one-second mutation budget',()=>{
