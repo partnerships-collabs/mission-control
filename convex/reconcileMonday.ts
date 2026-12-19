@@ -3,15 +3,113 @@ import {summarizeMondayRows,type MondayRow} from './mondayRevenueMath';
 
 const split=(name:string)=>{const match=/\s+[xX]\s+/.exec(name);return match?[name.slice(0,match.index).trim(),name.slice(match.index+match[0].length).trim()]:[name.trim(),''];};
 const escape=(s:string)=>s.replace(/[.*+?^${}()|[\]\\]/g,'\\$&');
+const ascii=(value:string)=>{for(let i=0;i<value.length;i++)if(value.charCodeAt(i)>127)return false;return true;};
+
+type PreparedClose={
+  deal:CloseFact; lead:string; note:string; normalLead:string; normalNote:string;
+  lowerLead:string; lowerNote:string; names:string[]; serialized:string;
+};
+type PrefixEntry={lower:string;index:number};
+type CloseIndex={
+  rows:PreparedClose[];
+  byId:Map<string,PreparedClose>;
+  byNormalLead:Map<string,number[]>;
+  byNormalNote:Map<string,number[]>;
+  leadPrefix:PrefixEntry[];
+  notePrefix:PrefixEntry[];
+  asciiOnly:boolean;
+};
+
+const creatorNormalizer=(aliases:Record<string,string>)=>(name:string)=>{
+  const clean=normalized(name.replace(/\([^)]*\)|\[[^]]*\]/g,''));
+  return aliases[clean]??clean;
+};
+const pushIndex=(map:Map<string,number[]>,key:string,index:number)=>{
+  const list=map.get(key);if(list)list.push(index);else map.set(key,[index]);
+};
+function prefixHits(sorted:PrefixEntry[],prefix:string){
+  if(!prefix)return [] as number[];
+  let lo=0,hi=sorted.length;
+  while(lo<hi){const mid=(lo+hi)>>1;if(sorted[mid].lower<prefix)lo=mid+1;else hi=mid;}
+  const hits:number[]=[];
+  for(let i=lo;i<sorted.length&&sorted[i].lower.startsWith(prefix);i++)hits.push(sorted[i].index);
+  return hits;
+}
+function prepareClose(facts:CloseFact[],aliases:Record<string,string>,serialize:boolean):CloseIndex{
+  const creatorName=creatorNormalizer(aliases);
+  const rows=facts.map(d=>{
+    const lead=d.lead_name,note=d.note;
+    return {deal:d,lead,note,normalLead:normalized(lead),normalNote:normalized(note),
+      lowerLead:lead.toLowerCase(),lowerNote:note.toLowerCase(),
+      names:[split(note)[1],...d.creators].filter(Boolean).map(creatorName),
+      serialized:serialize?canonical(d):''};
+  });
+  const byId=new Map(rows.map(row=>[row.deal.id,row]));
+  const byNormalLead=new Map<string,number[]>(),byNormalNote=new Map<string,number[]>();
+  const leadPrefix:PrefixEntry[]=[],notePrefix:PrefixEntry[]=[];
+  for(let i=0;i<rows.length;i++){
+    pushIndex(byNormalLead,rows[i].normalLead,i);pushIndex(byNormalNote,rows[i].normalNote,i);
+    leadPrefix.push({lower:rows[i].lowerLead,index:i});notePrefix.push({lower:rows[i].lowerNote,index:i});
+  }
+  const byLower=(a:PrefixEntry,b:PrefixEntry)=>a.lower<b.lower?-1:a.lower>b.lower?1:a.index-b.index;
+  leadPrefix.sort(byLower);notePrefix.sort(byLower);
+  const asciiOnly=rows.every(row=>ascii(row.lead)&&ascii(row.note));
+  return {rows,byId,byNormalLead,byNormalNote,leadPrefix,notePrefix,asciiOnly};
+}
+function brandCandidateIndexes(index:CloseIndex,brand:string,normalBrand:string){
+  // Prefix/normalized lookup is a candidate superset. The original brand predicate
+  // still decides membership so Course/Coursera and multi-word names stay exact.
+  if(!brand)return [] as number[];
+  if(!index.asciiOnly||!ascii(brand))return index.rows.map((_,i)=>i);
+  const seen=new Set<number>();
+  for(const i of index.byNormalLead.get(normalBrand)??[])seen.add(i);
+  for(const i of index.byNormalNote.get(normalBrand)??[])seen.add(i);
+  const lower=brand.toLowerCase();
+  for(const i of prefixHits(index.leadPrefix,lower))seen.add(i);
+  for(const i of prefixHits(index.notePrefix,lower))seen.add(i);
+  return [...seen].sort((a,b)=>a-b);
+}
+function brandMatches(brand:string,normalBrand:string,row:PreparedClose,pattern:RegExp){
+  return Boolean(brand&&(normalBrand===row.normalLead||normalBrand===row.normalNote||pattern.test(row.lead)||pattern.test(row.note)));
+}
+function creatorMatches(target:string,names:string[]){
+  return !target||!names.length||names.some(v=>v&&(v==='ca'||v==='creatorsagency'||v.includes(target)||target.includes(v)));
+}
 
 export function assertOverrideEvidenceStable(items:ReconciliationFact[],facts:CloseFact[],previous:CloseFact[],aliases:Record<string,string>={}) {
   // This runs inside the publication transaction (one-second CPU budget).
-  // Normalize/canonicalize each fact once, not for every reviewed exception.
-  const creatorName=(name:string)=>{const clean=normalized(name.replace(/\([^)]*\)|\[[^]]*\]/g,''));return aliases[clean]??clean;};
-  const prepare=(rows:CloseFact[])=>rows.map(d=>({id:d.id,lead:d.lead_name,note:d.note,
-    normalLead:normalized(d.lead_name),normalNote:normalized(d.note),names:[split(d.note)[1],...d.creators].filter(Boolean).map(creatorName),serialized:canonical(d)}))
-    .sort((a,b)=>a.id.localeCompare(b.id));
-  const current=prepare(facts),prior=prepare(previous);
+  // Index each capture once, then compare only the Close facts that can affect
+  // a reviewed exception. Matching and canonical comparison rules are unchanged.
+  const creatorName=creatorNormalizer(aliases);
+  const current=prepareClose(facts,aliases,true),prior=prepareClose(previous,aliases,true);
+  const related=(index:CloseIndex,brand:string,target:string,references:Set<string>,brandCache:Map<string,PreparedClose[]>,relatedCache:Map<string,string>)=>{
+    const brandKey=brand+'\0'+target;
+    let brandRows=brandCache.get(brandKey);
+    if(!brandRows){
+      const normalBrand=normalized(brand),pattern=new RegExp('^'+escape(brand)+'(?:\\b|\\s|\\()','i');
+      brandRows=[];
+      if(brand){
+        for(const i of brandCandidateIndexes(index,brand,normalBrand)){
+          const row=index.rows[i];
+          if(brandMatches(brand,normalBrand,row,pattern)&&creatorMatches(target,row.names))brandRows.push(row);
+        }
+      }
+      brandCache.set(brandKey,brandRows);
+    }
+    const extras:PreparedClose[]=[];
+    const seen=new Set(brandRows.map(row=>row.deal.id));
+    for(const id of references){
+      const row=index.byId.get(id);
+      if(row&&!seen.has(id)){seen.add(id);extras.push(row);}
+    }
+    const cacheKey=brandKey+'\0'+extras.map(row=>row.deal.id).sort((a,b)=>a.localeCompare(b)).join('\0');
+    const cached=relatedCache.get(cacheKey);if(cached)return cached;
+    const rows=extras.length?[...brandRows,...extras].sort((a,b)=>a.deal.id.localeCompare(b.deal.id)): [...brandRows].sort((a,b)=>a.deal.id.localeCompare(b.deal.id));
+    const serialized='['+rows.map(row=>row.serialized).join(',')+']';
+    relatedCache.set(cacheKey,serialized);return serialized;
+  };
+  const currentBrand=new Map<string,PreparedClose[]>(),priorBrand=new Map<string,PreparedClose[]>();
+  const currentRelated=new Map<string,string>(),priorRelated=new Map<string,string>();
   const checked=new Set<string>();
   for(const item of items){
     const o=item.override;
@@ -19,30 +117,29 @@ export function assertOverrideEvidenceStable(items:ReconciliationFact[],facts:Cl
     const [brand,creator]=split(item.name),target=creatorName(creator);
     const references=new Set(o.references),key=JSON.stringify([brand,target,[...references].sort()]);
     if(checked.has(key))continue;checked.add(key);
-    const normalBrand=normalized(brand),pattern=new RegExp('^'+escape(brand)+'(?:\\b|\\s|\\()','i');
-    const related=(rows:ReturnType<typeof prepare>)=>'['+rows.filter(d=>references.has(d.id)||Boolean(brand&&(
-      (normalBrand===d.normalLead||normalBrand===d.normalNote||pattern.test(d.lead)||pattern.test(d.note))
-      &&(!target||!d.names.length||d.names.some(v=>v&&(v==='ca'||v==='creatorsagency'||v.includes(target)||target.includes(v)))))))
-      .map(d=>d.serialized).join(',')+']';
     // Existing reviewed exceptions remain valid only against the reviewed Close
     // evidence. Explicit references always apply; same-brand wins for a different
     // known creator are unrelated. Unknown creators remain conservative.
     // Never let a relevant later win silently bypass duplicate detection.
-    if(related(current)!==related(prior))throw Error('monday_override_requires_review');
+    if(related(current,brand,target,references,currentBrand,currentRelated)!==related(prior,brand,target,references,priorBrand,priorRelated))throw Error('monday_override_requires_review');
   }
 }
 
 /** Same accounting contract as the Python collector, using immutable captured inputs. */
 export function reconcileMonday(items:ReconciliationFact[], opportunities:CloseFact[], aliases:Record<string,string>, date:string):MondayRow[] {
-  const creatorName=(v:string)=>{const clean=normalized(v.replace(/\([^)]*\)|\[[^]]*\]/g,''));return aliases[clean]??clean;};
-  const prepared=opportunities.map(d=>({deal:d,lead:normalized(d.lead_name),note:normalized(d.note),
-    names:[split(d.note)[1],...d.creators].filter(Boolean).map(creatorName)}));
+  const creatorName=creatorNormalizer(aliases);
+  const index=prepareClose(opportunities,aliases,false);
   const candidateCache=new Map<string,CloseFact[]>();
   const findCandidates=(brand:string,creator:string)=>{
     const key=brand+'\0'+creator;if(candidateCache.has(key))return candidateCache.get(key)!;
     const target=creatorName(creator),normalBrand=normalized(brand),pattern=new RegExp('^'+escape(brand)+'(?:\\b|\\s|\\()','i');
-    const candidates=prepared.filter(p=>p.deal.value&&brand&&(normalBrand===p.lead||normalBrand===p.note||pattern.test(p.deal.lead_name)||pattern.test(p.deal.note))
-      &&(!p.names.length||p.names.some(v=>v&&(v==='ca'||v==='creatorsagency'||v.includes(target)||target.includes(v))))).map(p=>p.deal);
+    const candidates:CloseFact[]=[];
+    if(brand){
+      for(const i of brandCandidateIndexes(index,brand,normalBrand)){
+        const row=index.rows[i];
+        if(row.deal.value&&brandMatches(brand,normalBrand,row,pattern)&&creatorMatches(target,row.names))candidates.push(row.deal);
+      }
+    }
     candidateCache.set(key,candidates);return candidates;
   };
   const originals=new Map(items.map(i=>[i.itemId,i]));
