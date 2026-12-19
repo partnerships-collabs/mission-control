@@ -29,8 +29,21 @@ export const recordIngestionReceipt = internalMutation({args:{collectorRunId:v.s
 }});
 export const activePublication = (ctx:ReadCtx) => ctx.db.query('revenue_publication').withIndex('by_key',q=>q.eq('key','active')).unique();
 function canonical(value:unknown):string {
-  if (Array.isArray(value)) return '['+value.map(canonical).join(',')+']';
-  if (value && typeof value==='object') return '{'+Object.entries(value).sort(([a],[b])=>a.localeCompare(b)).map(([k,v])=>JSON.stringify(k)+':'+canonical(v)).join(',')+'}';
+  if (Array.isArray(value)) {
+    let out='[';
+    for (let i=0;i<value.length;i++) { if (i) out+=','; out+=canonical(value[i]); }
+    return out+']';
+  }
+  if (value && typeof value==='object') {
+    const entries=Object.entries(value as Record<string,unknown>);
+    entries.sort(([a],[b])=>a.localeCompare(b));
+    let out='{';
+    for (let i=0;i<entries.length;i++) {
+      if (i) out+=',';
+      out+=JSON.stringify(entries[i][0])+':'+canonical(entries[i][1]);
+    }
+    return out+'}';
+  }
   return JSON.stringify(value);
 }
 
