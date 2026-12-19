@@ -8,7 +8,7 @@ import re
 import uuid
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from pathlib import Path
 
@@ -28,6 +28,13 @@ COLUMNS = {'numbers': 'numbers', 'numbers7': 'numbers', 'creator_payment': 'numb
 ITEM_FIELDS = 'id name updated_at state board{id} column_values{id text value} subitems{id}'
 IMPACT_ALIASES = {'divvy': 'bill', 'divvybonus': 'bill', 'monarchmoney': 'monarch',
                   'rocketcard': 'rocket', 'sofix': 'sofi'}
+# Permanently deleted items are omitted by items(ids, exclude_nonactive: false).
+# Confirm those deletions from board activity_logs before pruning known IDs.
+MAX_CONFIRMED_DELETIONS_PER_RUN = 5
+ACTIVITY_LOG_PAGE_SIZE = 100
+ACTIVITY_LOG_MAX_PAGES = 100
+ACTIVITY_LOG_LOOKBACK_DAYS = 90
+LIFECYCLE_EVENTS = ('delete_pulse', 'restore_pulse', 'archive_pulse', 'create_pulse')
 
 
 
@@ -83,7 +90,94 @@ def _get(session, url, **kwargs):
     return response.json()
 
 
-def fetch_monday(key, known_ids=()):
+def _item_ids(values):
+    return ','.join(sorted({str(v) for v in values}, key=int))
+
+
+def _activity_pulse_id(entry):
+    data = entry.get('data') if isinstance(entry, dict) else None
+    if isinstance(data, str):
+        try:
+            data = json.loads(data)
+        except json.JSONDecodeError:
+            return None
+    if not isinstance(data, dict) or data.get('pulse_id') is None:
+        return None
+    pulse_id = str(data['pulse_id'])
+    return pulse_id if pulse_id.isdigit() else None
+
+
+def _activity_created_at(entry):
+    try:
+        return int(entry.get('created_at') or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _record_lifecycle(latest, entry, wanted):
+    if not isinstance(entry, dict) or entry.get('event') not in LIFECYCLE_EVENTS:
+        return
+    pulse_id = _activity_pulse_id(entry)
+    if pulse_id not in wanted:
+        return
+    stamp = _activity_created_at(entry)
+    previous = latest.get(pulse_id)
+    if previous is None or stamp >= previous[0]:
+        latest[pulse_id] = (stamp, entry['event'])
+
+
+def _activity_log_pages(query, *, item_ids=None, since=None):
+    page = 1
+    while page <= ACTIVITY_LOG_MAX_PAGES:
+        arguments = ['limit:%d' % ACTIVITY_LOG_PAGE_SIZE, 'page:%d' % page]
+        variables, definitions = {}, []
+        if item_ids is not None:
+            definitions.append('$ids:[ID!]!')
+            arguments.append('item_ids:$ids')
+            variables['ids'] = list(item_ids)
+        if since is not None:
+            definitions.append('$from:ISO8601DateTime!')
+            arguments.append('from:$from')
+            variables['from'] = since
+        signature = '(' + ','.join(definitions) + ')' if definitions else ''
+        boards = query('query%s{boards(ids:[%s]){activity_logs(%s){event data created_at}}}' % (
+            signature, BOARD_ID, ','.join(arguments)), variables)['boards']
+        if len(boards) != 1 or not isinstance(boards[0].get('activity_logs'), list):
+            revenue.log.error('Monday activity_logs response was incomplete while confirming deleted item IDs')
+            raise revenue.ConnectorError('validation')
+        logs = boards[0]['activity_logs']
+        yield logs
+        if len(logs) < ACTIVITY_LOG_PAGE_SIZE:
+            return
+        page += 1
+    revenue.log.error('Monday activity_logs pagination exceeded %s pages while confirming deleted item IDs',
+                      ACTIVITY_LOG_MAX_PAGES)
+    raise revenue.ConnectorError('validation')
+
+
+def confirmed_deleted_item_ids(query, item_ids):
+    """Return IDs whose latest lifecycle event is delete_pulse."""
+    wanted = set(item_ids)
+    latest = {}
+    ordered = sorted(wanted, key=int)
+    for offset in range(0, len(ordered), 100):
+        batch = ordered[offset:offset + 100]
+        for logs in _activity_log_pages(query, item_ids=batch):
+            for entry in logs:
+                _record_lifecycle(latest, entry, wanted)
+    unresolved = [item_id for item_id in ordered if latest.get(item_id, (0, None))[1] != 'delete_pulse']
+    if unresolved:
+        # item_ids can omit events for permanently deleted pulses; scan recent board history.
+        since = (datetime.now(timezone.utc) - timedelta(days=ACTIVITY_LOG_LOOKBACK_DAYS)).strftime('%Y-%m-%dT%H:%M:%SZ')
+        for logs in _activity_log_pages(query, since=since):
+            for entry in logs:
+                _record_lifecycle(latest, entry, wanted)
+            if all(latest.get(item_id, (0, None))[1] == 'delete_pulse' for item_id in unresolved):
+                break
+    return {item_id for item_id in ordered if latest.get(item_id, (0, None))[1] == 'delete_pulse'}
+
+
+def fetch_monday(key, known_ids=(), protected_ids=()):
     session = requests.Session()
     session.headers.update({'Authorization': key, 'API-Version': '2026-04'})
 
@@ -115,17 +209,64 @@ def fetch_monday(key, known_ids=()):
             raise revenue.ConnectorError('validation')
         cursors.add(cursor)
         page = query('query($c:String!){next_items_page(limit:500,cursor:$c){cursor items{' + ITEM_FIELDS + '}}}', {'c': cursor})['next_items_page']
-    # Preserve history when rows are archived. A deletion/move is never silently zeroed.
-    missing = sorted(set(known_ids) - ids)
+    # Preserve history when rows are archived. Confirmed permanent deletions of
+    # unprotected items may be pruned; moves, partial reads and mass drops fail.
+    missing = sorted(set(known_ids) - ids, key=int)
+    recovered, absent, deleted_in_api = [], [], []
     for offset in range(0, len(missing), 100):
         batch = missing[offset:offset+100]
         found = query('query($ids:[ID!]!){items(ids:$ids,limit:100,exclude_nonactive:false){' + ITEM_FIELDS + '}}', {'ids': batch})['items']
-        if {i['id'] for i in found} != set(batch):
-            raise revenue.ConnectorError('validation')
+        if not isinstance(found, list):
+            raise revenue.ConnectorError('malformed_response')
+        found_by_id = {}
         for item in found:
-            if item['state'] not in ('active', 'archived') or item['board']['id'] != BOARD_ID or item.get('subitems'):
+            item_id = item.get('id') if isinstance(item, dict) else None
+            if item_id in found_by_id or item_id not in batch:
+                revenue.log.error('Monday items lookup returned unexpected IDs for known history batch %s', _item_ids(batch))
                 raise revenue.ConnectorError('validation')
-            rows.append(item)
+            found_by_id[item_id] = item
+        for item_id in batch:
+            item = found_by_id.get(item_id)
+            if item is None:
+                absent.append(item_id)
+                continue
+            board_id = (item.get('board') or {}).get('id')
+            if item.get('subitems') or board_id != BOARD_ID:
+                revenue.log.error('Monday item %s is not an active or archived row on board %s (state=%s board=%s)',
+                                  item_id, BOARD_ID, item.get('state'), board_id)
+                raise revenue.ConnectorError('validation')
+            if item.get('state') in ('active', 'archived'):
+                recovered.append(item)
+            elif item.get('state') == 'deleted':
+                deleted_in_api.append(item_id)
+            else:
+                revenue.log.error('Monday item %s has unexpected state %s', item_id, item.get('state'))
+                raise revenue.ConnectorError('validation')
+    rows.extend(recovered)
+    candidates = sorted(set(absent) | set(deleted_in_api), key=int)
+    if candidates:
+        revenue.log.warning('Monday known item IDs missing from active and archived reads on board %s: %s',
+                            BOARD_ID, _item_ids(candidates))
+        confirmed = set(deleted_in_api)
+        if absent:
+            confirmed.update(confirmed_deleted_item_ids(query, absent))
+        unconfirmed = [item_id for item_id in candidates if item_id not in confirmed]
+        if unconfirmed:
+            revenue.log.error('Monday item IDs missing without confirmed delete_pulse; refusing to prune '
+                              '(possible partial API response, permission error, board move, or expired activity log): %s',
+                              _item_ids(unconfirmed))
+            raise revenue.ConnectorError('validation')
+        protected = [item_id for item_id in candidates if item_id in set(protected_ids)]
+        if protected:
+            revenue.log.error('Monday policy override item IDs were deleted; refusing to prune known history: %s',
+                              _item_ids(protected))
+            raise revenue.ConnectorError('validation')
+        if len(candidates) > MAX_CONFIRMED_DELETIONS_PER_RUN:
+            revenue.log.error('Monday confirmed deletions exceed safety threshold %s; refusing to prune item IDs: %s',
+                              MAX_CONFIRMED_DELETIONS_PER_RUN, _item_ids(candidates))
+            raise revenue.ConnectorError('validation')
+        revenue.log.warning('Pruning confirmed deleted Monday item IDs after delete_pulse or deleted state: %s',
+                            _item_ids(candidates))
     if not rows:
         raise revenue.ConnectorError('empty_data')
     return rows
@@ -389,7 +530,7 @@ def collect(now, state_path=None, policy_path=None, *, secrets=None, opportuniti
     if not isinstance(known, list) or any(not isinstance(i, str) or not i.isdigit() for i in known):
         raise revenue.ConnectorError('validation')
     with ThreadPoolExecutor(max_workers=3) as pool:
-        items_future = pool.submit(fetch_monday, revenue.read_secret('monday'), known)
+        items_future = pool.submit(fetch_monday, revenue.read_secret('monday'), known, tuple(overrides))
         close_future = None if opportunities is not None else pool.submit(fetch_close_evidence, secrets.close_api_key if secrets else revenue.read_secret('close'), now)
         impact_future = pool.submit(fetch_impact_evidence, secrets.impact_sid if secrets else revenue.read_secret('impact_sid'), secrets.impact_reporting_password if secrets else revenue.read_secret('impact_reporting_password'), now)
         items = items_future.result()

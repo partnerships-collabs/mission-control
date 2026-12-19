@@ -39,8 +39,20 @@ lifetime collectors. The five existing source definitions remain authoritative.
 1Password key `monday` supplies the API token through the approved loader; no new
 runtime secret mirror is needed. Monday is read-only. Previously observed item
 IDs persist in the service's private state directory as `monday-item-ids.json`.
-Archived rows are re-read by ID. Missing, deleted or moved history causes a failed
-attempt rather than silently dropping previously counted revenue.
+Archived rows are re-read by ID. A known ID that is absent from both the active
+board page and `items(ids, exclude_nonactive: false)` is treated as a possible
+permanent deletion: Monday omits permanently deleted pulses from that lookup.
+The collector confirms each absent ID from board `activity_logs` (`delete_pulse`
+as the latest lifecycle event, with no later `restore_pulse`) or from an
+`items` payload whose `state` is `deleted`. Confirmed deletions of items that
+are not private policy overrides are pruned from `monday-item-ids.json` and
+logged with the exact IDs, so one deleted row cannot freeze daily publication.
+Dry runs (`--dry-run` / `read_only=True`) never rewrite the ID file.
+
+The run still fails closed, with the missing IDs and reason in the collector
+log, when deletion is unconfirmed, a policy override item disappeared, a row
+moved to another board, the items lookup is partial or malformed, or more than
+five confirmed deletions appear in one capture.
 
 Audit uploads use 100-row chunks and a finalization mutation that independently
 validates every included amount/date, unique item IDs and both cent-based totals.
