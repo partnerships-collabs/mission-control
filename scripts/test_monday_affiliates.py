@@ -1,5 +1,8 @@
+import json
+import tempfile
 import unittest
 from datetime import datetime
+from pathlib import Path
 from unittest.mock import patch
 import test_revenue_collector  # Secret-free connector stubs.
 import monday_affiliates as m
@@ -10,6 +13,47 @@ NOW = datetime(2026,9,9,tzinfo=m.revenue.CHICAGO)
 def item(number='1', name='Snap x Creator One', **columns):
     values={'numbers':'100','status6':'Paid In Full','date':'2026-08-31','date4':'2026-07-31','label':'Direct','invoice__0':'A1',**columns}
     return {'id':number,'name':name,'state':'active','updated_at':'2026-09-01T00:00:00Z','column_values':[{'id':k,'text':v} for k,v in values.items()]}
+
+def board_item(number='1', **fields):
+    row = {**item(number), 'board': {'id': m.BOARD_ID}, 'subitems': []}
+    row.update(fields)
+    return row
+
+def activity(event, pulse_id, created_at='17000000000000000'):
+    return {'event': event, 'created_at': created_at,
+            'data': json.dumps({'pulse_id': int(pulse_id) if str(pulse_id).isdigit() else pulse_id, 'board_id': int(m.BOARD_ID)})}
+
+COLUMNS = [{'id': k, 'type': v} for k, v in m.COLUMNS.items()]
+
+class FakeMonday:
+    def __init__(self, active, lookups=None, logs=None, scan_logs=None):
+        self.active = active
+        self.lookups = lookups or {}
+        self.logs = logs or []
+        self.scan_logs = scan_logs
+        self.headers = {}
+        self.queries = []
+
+    def post(self, *args, **kwargs):
+        query = kwargs['json']['query']
+        variables = kwargs['json'].get('variables') or {}
+        self.queries.append(query)
+        if 'items_page' in query:
+            data = {'boards': [{'columns': COLUMNS, 'items_page': {'cursor': None, 'items': self.active}}]}
+        elif 'next_items_page' in query:
+            data = {'next_items_page': {'cursor': None, 'items': []}}
+        elif 'activity_logs' in query:
+            source = self.logs if 'item_ids' in query or self.scan_logs is None else self.scan_logs
+            if 'item_ids' in query:
+                wanted = {str(v) for v in variables.get('ids', [])}
+                source = [entry for entry in self.logs if str(json.loads(entry['data']).get('pulse_id')) in wanted]
+            data = {'boards': [{'activity_logs': source}]}
+        elif 'items(' in query:
+            ids = [str(v) for v in variables.get('ids', [])]
+            data = {'items': [self.lookups[i] for i in ids if i in self.lookups]}
+        else:
+            raise AssertionError(query)
+        return type('R', (), {'status_code': 200, 'raise_for_status': lambda self: None, 'json': lambda self, payload={'data': data}: payload})()
 
 def deal(name='Snap x Creator One', value=10000, **fields):
     return {'id':'oppo_example','note':name,'lead_name':name.split(' x ')[0],'value':value,**fields}
@@ -87,21 +131,125 @@ class ReconciliationTests(unittest.TestCase):
         self.assertIn('monday_affiliates',payload['sourceHealth']);self.assertNotIn('closeLast30DayUsd',payload)
 
     def test_pagination_archived_history_and_missing_rows(self):
-        archived={**item('9'),'board':{'id':m.BOARD_ID},'subitems':[],'state':'archived'}
-        active={**item(),'board':{'id':m.BOARD_ID},'subitems':[]}
-        responses=[{'boards':[{'columns':[{'id':k,'type':v} for k,v in m.COLUMNS.items()],
-                    'items_page':{'cursor':'next','items':[active]}}]},
-                   {'next_items_page':{'cursor':None,'items':[]}}, {'items':[archived]}]
-        class Session:
-            def __init__(self):self.headers={}
-            def post(self,*args,**kwargs):
-                data=responses.pop(0)
-                return type('R',(),{'status_code':200,'raise_for_status':lambda self:None,'json':lambda self:{'data':data}})()
-        with patch.object(m.requests,'Session',Session,create=True):
+        archived=board_item('9', state='archived')
+        active=board_item()
+        session=FakeMonday([active], lookups={'9': archived})
+        with patch.object(m.requests,'Session',lambda: session, create=True):
             self.assertEqual(len(m.fetch_monday('test',['9'])),2)
-        responses.extend([{'boards':[{'columns':[{'id':k,'type':v} for k,v in m.COLUMNS.items()],
-                         'items_page':{'cursor':None,'items':[active]}}]}, {'items':[]}])
-        with patch.object(m.requests,'Session',Session,create=True), self.assertRaises(m.revenue.ConnectorError):m.fetch_monday('test',['9'])
+        session=FakeMonday([active], lookups={}, logs=[], scan_logs=[])
+        with patch.object(m.requests,'Session',lambda: session, create=True), \
+             self.assertLogs(m.revenue.log, level='ERROR') as captured, \
+             self.assertRaises(m.revenue.ConnectorError):
+            m.fetch_monday('test',['9'])
+        self.assertTrue(any('9' in line and 'without confirmed delete_pulse' in line for line in captured.output))
+
+
+class DeletionRecoveryTests(unittest.TestCase):
+    def fetch(self, session, known, protected=()):
+        with patch.object(m.requests, 'Session', lambda: session, create=True):
+            return m.fetch_monday('test', known, protected)
+
+    def test_confirmed_single_deleted_item_is_pruned_and_logged(self):
+        deleted = '13701861281'
+        session = FakeMonday([board_item()], logs=[activity('delete_pulse', deleted)])
+        with self.assertLogs(m.revenue.log, level='WARNING') as captured:
+            rows = self.fetch(session, ['1', deleted])
+        self.assertEqual([row['id'] for row in rows], ['1'])
+        self.assertTrue(any(deleted in line and 'Pruning confirmed deleted' in line for line in captured.output))
+
+    def test_deleted_state_from_items_lookup_is_confirmed_without_activity_logs(self):
+        session = FakeMonday([board_item()], lookups={'9': board_item('9', state='deleted')})
+        rows = self.fetch(session, ['1', '9'])
+        self.assertEqual([row['id'] for row in rows], ['1'])
+        self.assertFalse(any('activity_logs' in query for query in session.queries))
+
+    def test_policy_override_item_deletion_fails_closed(self):
+        session = FakeMonday([board_item('2')], logs=[activity('delete_pulse', '1')])
+        with self.assertLogs(m.revenue.log, level='ERROR') as captured, self.assertRaises(m.revenue.ConnectorError):
+            self.fetch(session, ['1', '2'], protected=('1',))
+        self.assertTrue(any('policy override' in line and '1' in line for line in captured.output))
+
+    def test_unconfirmed_missing_item_or_partial_api_response_fails_with_ids(self):
+        session = FakeMonday([board_item()], lookups={}, logs=[activity('update_column_value', '9')], scan_logs=[])
+        with self.assertLogs(m.revenue.log, level='ERROR') as captured, self.assertRaises(m.revenue.ConnectorError):
+            self.fetch(session, ['1', '9'])
+        self.assertTrue(any('9' in line and 'without confirmed delete_pulse' in line for line in captured.output))
+
+    def test_restore_after_delete_is_not_treated_as_confirmed_deletion(self):
+        session = FakeMonday([board_item()], logs=[
+            activity('restore_pulse', '9', '17000000000000002'),
+            activity('delete_pulse', '9', '17000000000000001'),
+        ], scan_logs=[])
+        with self.assertRaises(m.revenue.ConnectorError):
+            self.fetch(session, ['1', '9'])
+
+    def test_mass_deletion_hits_safety_threshold(self):
+        missing = [str(n) for n in range(10, 16)]
+        session = FakeMonday([board_item()], logs=[activity('delete_pulse', item_id) for item_id in missing])
+        with self.assertLogs(m.revenue.log, level='ERROR') as captured, self.assertRaises(m.revenue.ConnectorError):
+            self.fetch(session, ['1', *missing])
+        self.assertTrue(any('safety threshold' in line and '10' in line for line in captured.output))
+
+    def test_archived_items_are_still_preserved(self):
+        session = FakeMonday([board_item()], lookups={'9': board_item('9', state='archived')})
+        rows = self.fetch(session, ['1', '9'])
+        self.assertEqual(sorted(row['id'] for row in rows), ['1', '9'])
+        self.assertEqual(next(row['state'] for row in rows if row['id'] == '9'), 'archived')
+
+    def test_item_moved_to_another_board_still_fails(self):
+        moved = board_item('9', board={'id': '1'})
+        session = FakeMonday([board_item()], lookups={'9': moved})
+        with self.assertLogs(m.revenue.log, level='ERROR') as captured, self.assertRaises(m.revenue.ConnectorError):
+            self.fetch(session, ['1', '9'])
+        self.assertTrue(any('9' in line and 'board' in line for line in captured.output))
+
+    def test_activity_log_fallback_scan_confirms_deletion_when_item_ids_are_empty(self):
+        deleted = '13701861281'
+        session = FakeMonday([board_item()], logs=[], scan_logs=[activity('delete_pulse', deleted)])
+        rows = self.fetch(session, ['1', deleted])
+        self.assertEqual([row['id'] for row in rows], ['1'])
+        self.assertTrue(any('activity_logs' in query and 'item_ids' not in query for query in session.queries))
+
+    def _collect(self, tmp, *, read_only, fetch_rows):
+        state = Path(tmp) / 'monday-item-ids.json'
+        policy = Path(tmp) / 'monday-policy.json'
+        state.write_text(json.dumps(['1', '13701861281']))
+        policy.write_text(json.dumps(POLICY))
+        with patch.object(m, 'fetch_monday', return_value=fetch_rows) as fetch, \
+             patch.object(m.revenue, 'read_secret', return_value='monday-key'), \
+             patch.object(m, 'fetch_close_evidence', return_value=[]), \
+             patch.object(m, 'fetch_impact_evidence', return_value=[{'name': 'Snap', 'id': '1', 'year': 2026, 'grossCents': 1}]):
+            result = m.collect(NOW, state, policy, opportunities=[], read_only=read_only)
+        return state, fetch, result
+
+    def test_collect_prunes_known_ids_after_successful_fetch(self):
+        remaining = [item()]
+        with tempfile.TemporaryDirectory() as tmp:
+            state, fetch, result = self._collect(tmp, read_only=False, fetch_rows=remaining)
+            self.assertEqual(json.loads(state.read_text()), ['1'])
+            self.assertEqual(fetch.call_args.args[1], ['1', '13701861281'])
+            self.assertEqual(result['summary']['totalRows'], 1)
+
+    def test_read_only_collect_does_not_mutate_monday_item_ids(self):
+        remaining = [item()]
+        with tempfile.TemporaryDirectory() as tmp:
+            state, _, _ = self._collect(tmp, read_only=True, fetch_rows=remaining)
+            self.assertEqual(json.loads(state.read_text()), ['1', '13701861281'])
+
+    def test_collect_passes_override_ids_as_protected(self):
+        remaining = [item()]
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / 'monday-item-ids.json'
+            policy = Path(tmp) / 'monday-policy.json'
+            state.write_text(json.dumps(['1']))
+            policy.write_text(json.dumps({**POLICY, 'overrides': {
+                '1': {'fingerprint': m.item_fingerprint(item()), 'disposition': 'included', 'references': ['invoice-A1']}
+            }}))
+            with patch.object(m, 'fetch_monday', return_value=remaining) as fetch, \
+                 patch.object(m.revenue, 'read_secret', return_value='monday-key'), \
+                 patch.object(m, 'fetch_impact_evidence', return_value=[{'name': 'Snap', 'id': '1', 'year': 2026, 'grossCents': 1}]):
+                m.collect(NOW, state, policy, opportunities=[], read_only=True)
+            self.assertEqual(fetch.call_args.args[2], ('1',))
 
 
 if __name__=='__main__':unittest.main()

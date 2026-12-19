@@ -85,7 +85,9 @@ def collect_payload(*, dry_run=False, now=None, mode='publish', secrets=None, ru
             fetch_audit = lambda: monday.collect(now, state_root / 'monday-item-ids.json', secrets=secrets,
                                    opportunities=opportunities, msn_from_monday=True, read_only=dry_run)
             audit = progress.memo('monday', fetch_audit, revenue.utc_iso)[0] if progress else fetch_audit()
-            if any(row.get('source') == 'msn' and row['disposition'] == 'review' for row in audit['rows']):
+            review_ids = [row['itemId'] for row in audit['rows'] if row.get('source') == 'msn' and row['disposition'] == 'review']
+            if review_ids:
+                revenue.log.error('MSN Monday rows require review; blocking publication: %s', ','.join(review_ids))
                 raise revenue.ConnectorError('validation')
             for source in ('msn', 'monday_affiliates'):
                 rows = [row for row in audit['rows'] if row['disposition'] == 'included'
@@ -98,6 +100,7 @@ def collect_payload(*, dry_run=False, now=None, mode='publish', secrets=None, ru
                 health[source] = revenue.SourceHealth(amount, 'success', audit['fetchedAt'], False)
         except Exception as error:
             audit = None
+            revenue.log.error('Monday reconciliation failed: %s', revenue.controlled_error_message(error))
             for source in ('msn', 'monday_affiliates'):
                 health[source] = revenue.SourceHealth(None, 'failed', revenue.utc_iso(), False,
                                                        revenue.controlled_error_message(error))
