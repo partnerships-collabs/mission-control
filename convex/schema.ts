@@ -30,6 +30,15 @@ export default defineSchema(
       code:v.optional(v.string()),retryable:v.optional(v.boolean())})
       .index('by_run',['collectorRunId']).index('by_started',['startedAt']).index('by_origin_started',['origin','startedAt']),
     revenue_close_captures:defineTable({runId:v.string(),index:v.number(),facts:v.array(closeFact)}).index('by_run_index',['runId','index']),
+    revenue_close_refresh_staging:defineTable({
+      lease:v.string(),version:v.number(),baselineId:v.id('revenue_unified_runs'),evidenceId:v.string(),
+      collectorRunId:v.string(),mondayAuditId:v.string(),snapshotDate:v.string(),startedAt:v.string(),fetchedAt:v.string(),
+      closeFactCount:v.number(),closeChunkCount:v.number(),closeChunksWritten:v.number(),
+      mondayRowCount:v.number(),mondayChunkCount:v.number(),mondayChunksWritten:v.number(),
+      rowsDigest:v.string(),closeDaysDigest:v.string(),sealed:v.boolean(),receivedAt:v.number(),
+      closeDays:v.optional(v.array(v.object({date:v.string(),amountCents:v.number()}))),
+      snapshot:v.optional(unifiedSnapshotValidator),summary:v.optional(mondaySummaryValidator),
+    }).index('by_lease',['lease']).index('by_run',['collectorRunId']),
     revenue_reconciliation_chunks:defineTable({auditId:v.string(),kind:v.union(v.literal('monday'),v.literal('close')),index:v.number(),
       items:v.array(reconciliationFact),close:v.array(closeFact)}).index('by_audit_kind_index',['auditId','kind','index']),
     revenue_reconciliation:defineTable({auditId:v.string(),itemChunks:v.number(),closeChunks:v.number(),creatorAliases:v.record(v.string(),v.string())})

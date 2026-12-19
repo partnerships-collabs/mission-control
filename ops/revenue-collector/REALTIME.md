@@ -21,8 +21,10 @@ Python's calculation must exactly match the shared TypeScript calculation before
 the baseline can be accepted. Every real-time run recomputes Monday exclusions
 against the latest complete Close capture. Existing manual exceptions whose related
 Close evidence changes block publication pending review; they cannot silently
-bypass overlap checks. Captured Close facts, Monday audit, period totals and the
-single publication pointer commit atomically.
+bypass overlap checks. Captured Close facts and Monday audit rows are staged in bounded
+chunk mutations. The verified run, Monday audit, period totals and the
+single publication pointer then commit atomically. A partial staging
+failure never moves the publication pointer.
 
 A daily run in live mode stages its affiliate baseline instead of publishing its
 older Close capture. A fresh worker merges it with current Close. Baseline/version

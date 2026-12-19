@@ -20,6 +20,17 @@ export async function loadMondayRows(ctx:QueryRunner,auditId:string,totalRows:nu
   return rows;
 }
 
+export async function loadCloseCapturePages(ctx:QueryRunner,runId:string,chunkCount:number):Promise<CloseFact[]>{
+  const facts:CloseFact[]=[];
+  for(let start=0;start<chunkCount;start+=PAGE){
+    const limit=Math.min(PAGE,chunkCount-start);
+    const page=await ctx.runQuery(internal.revenue.closeCaptureChunkPageInternal,{runId,startIndex:start,limit}) as Array<{index:number;facts:CloseFact[]}>;
+    if(page.length!==limit||page.some((chunk,i)=>chunk.index!==start+i))throw Error('incomplete_close_capture');
+    for(const chunk of page)facts.push(...chunk.facts);
+  }
+  return facts;
+}
+
 export async function loadEvidencePages(ctx:QueryRunner,auditId:string,itemChunks:number,closeChunks:number){
   const take=async(kind:'monday'|'close',count:number)=>{
     const monday:ReconciliationFact[]=[],close:CloseFact[]=[];
