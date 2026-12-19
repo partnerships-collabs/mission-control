@@ -17,7 +17,7 @@ type CloseIndex={
   byNormalNote:Map<string,number[]>;
   leadPrefix:PrefixEntry[];
   notePrefix:PrefixEntry[];
-  asciiOnly:boolean;
+  nonAsciiIndexes:number[];
 };
 
 const creatorNormalizer=(aliases:Record<string,string>)=>(name:string)=>{
@@ -47,27 +47,45 @@ function prepareClose(facts:CloseFact[],aliases:Record<string,string>,serialize:
   const byId=new Map(rows.map(row=>[row.deal.id,row]));
   const byNormalLead=new Map<string,number[]>(),byNormalNote=new Map<string,number[]>();
   const leadPrefix:PrefixEntry[]=[],notePrefix:PrefixEntry[]=[];
+  const nonAsciiIndexes:number[]=[];
   for(let i=0;i<rows.length;i++){
-    pushIndex(byNormalLead,rows[i].normalLead,i);pushIndex(byNormalNote,rows[i].normalNote,i);
-    leadPrefix.push({lower:rows[i].lowerLead,index:i});notePrefix.push({lower:rows[i].lowerNote,index:i});
+    // Index ASCII Close rows normally. Non-ASCII leads stay in a small scan set
+    // so a handful of Unicode names cannot disable the brand index in production.
+    if(ascii(rows[i].lead)&&ascii(rows[i].note)){
+      pushIndex(byNormalLead,rows[i].normalLead,i);pushIndex(byNormalNote,rows[i].normalNote,i);
+      leadPrefix.push({lower:rows[i].lowerLead,index:i});notePrefix.push({lower:rows[i].lowerNote,index:i});
+    }else nonAsciiIndexes.push(i);
   }
   const byLower=(a:PrefixEntry,b:PrefixEntry)=>a.lower<b.lower?-1:a.lower>b.lower?1:a.index-b.index;
   leadPrefix.sort(byLower);notePrefix.sort(byLower);
-  const asciiOnly=rows.every(row=>ascii(row.lead)&&ascii(row.note));
-  return {rows,byId,byNormalLead,byNormalNote,leadPrefix,notePrefix,asciiOnly};
+  return {rows,byId,byNormalLead,byNormalNote,leadPrefix,notePrefix,nonAsciiIndexes};
 }
 function brandCandidateIndexes(index:CloseIndex,brand:string,normalBrand:string){
   // Prefix/normalized lookup is a candidate superset. The original brand predicate
   // still decides membership so Course/Coursera and multi-word names stay exact.
   if(!brand)return [] as number[];
-  if(!index.asciiOnly||!ascii(brand))return index.rows.map((_,i)=>i);
   const seen=new Set<number>();
   for(const i of index.byNormalLead.get(normalBrand)??[])seen.add(i);
   for(const i of index.byNormalNote.get(normalBrand)??[])seen.add(i);
-  const lower=brand.toLowerCase();
-  for(const i of prefixHits(index.leadPrefix,lower))seen.add(i);
-  for(const i of prefixHits(index.notePrefix,lower))seen.add(i);
+  // ASCII brands can still match a non-ASCII lead through the original regex
+  // (`Snap` vs `Snap™`), so those rows are always scanned. Prefix lookup is only
+  // a complete superset when the brand itself is ASCII.
+  if(ascii(brand)){
+    const lower=brand.toLowerCase();
+    for(const i of prefixHits(index.leadPrefix,lower))seen.add(i);
+    for(const i of prefixHits(index.notePrefix,lower))seen.add(i);
+  }
+  for(const i of index.nonAsciiIndexes)seen.add(i);
   return [...seen].sort((a,b)=>a-b);
+}
+export function inspectCloseBrandIndex(facts:CloseFact[],aliases:Record<string,string>={}){
+  const index=prepareClose(facts,aliases,false);
+  return {
+    total:index.rows.length,
+    nonAscii:index.nonAsciiIndexes.length,
+    ascii:index.rows.length-index.nonAsciiIndexes.length,
+    candidateIndexes:(brand:string)=>brandCandidateIndexes(index,brand,normalized(brand)),
+  };
 }
 function brandMatches(brand:string,normalBrand:string,row:PreparedClose,pattern:RegExp){
   return Boolean(brand&&(normalBrand===row.normalLead||normalBrand===row.normalNote||pattern.test(row.lead)||pattern.test(row.note)));
@@ -77,7 +95,6 @@ function creatorMatches(target:string,names:string[]){
 }
 
 export function assertOverrideEvidenceStable(items:ReconciliationFact[],facts:CloseFact[],previous:CloseFact[],aliases:Record<string,string>={}) {
-  // This runs inside the publication transaction (one-second CPU budget).
   // Index each capture once, then compare only the Close facts that can affect
   // a reviewed exception. Matching and canonical comparison rules are unchanged.
   const creatorName=creatorNormalizer(aliases);

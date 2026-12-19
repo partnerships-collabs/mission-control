@@ -30,6 +30,7 @@ import type * as realtimeRevenue from "../realtimeRevenue.js";
 import type * as realtimeRevenueModel from "../realtimeRevenueModel.js";
 import type * as reconcileMonday from "../reconcileMonday.js";
 import type * as revenue from "../revenue.js";
+import type * as revenueChunkLoad from "../revenueChunkLoad.js";
 import type * as revenueEvidence from "../revenueEvidence.js";
 import type * as revenueIngestionErrors from "../revenueIngestionErrors.js";
 import type * as revenueMath from "../revenueMath.js";
@@ -68,6 +69,7 @@ declare const fullApi: ApiFromModules<{
   realtimeRevenueModel: typeof realtimeRevenueModel;
   reconcileMonday: typeof reconcileMonday;
   revenue: typeof revenue;
+  revenueChunkLoad: typeof revenueChunkLoad;
   revenueEvidence: typeof revenueEvidence;
   revenueIngestionErrors: typeof revenueIngestionErrors;
   revenueMath: typeof revenueMath;

@@ -65,15 +65,15 @@ async function main(){
     for(let i=0;i<data.length;i+=100)await client.mutation(internal.revenue.evidenceChunk,{auditId:audit.auditId,kind,index:i/100,items:kind==='monday'?data.slice(i,i+100):[],close:kind==='close'?data.slice(i,i+100):[]});
   }
   await client.mutation(internal.revenue.evidenceComplete,{auditId:audit.auditId,itemChunks:Math.ceil(rows.length/100),closeChunks:Math.ceil(facts.length/100),creatorAliases:inputs.creatorAliases});
-  const seeded=await client.mutation(internal.revenue.recordUnifiedRunInternal,payload);assert.equal(seeded.published,true,JSON.stringify(seeded));
+  const seeded=await client.action(internal.revenue.recordUnifiedRun,payload);assert.equal(seeded.published,true,JSON.stringify(seeded));
   await client.mutation(internal.revenue.configureRealtime,{mode:'shadow',organizationId:'orga_staging',subscriptionId:'whsub_staging'});
   const claim=await client.mutation(internal.revenue.claimCloseRefresh,{});assert.ok(claim);
-  const result=await client.mutation(internal.revenue.finishCloseRefresh,{lease:claim.lease,version:claim.version,baselineId:claim.baselineId,facts,startedAt:now,fetchedAt:new Date().toISOString()});
+  const result=await client.action(internal.revenue.publishCloseRefresh,{lease:claim.lease,version:claim.version,baselineId:claim.baselineId,facts,startedAt:now,fetchedAt:new Date().toISOString()});
   assert.equal(result.published,false);assert.equal(result.totalYtdUsd,expected.totalYtdUsd);assert.equal(result.totalAllTimeUsd,expected.totalAllTimeUsd);
   const before=await client.query(internal.revenue.allTimeRevenueInternal,{});assert.equal(before.snapshot!.datasetId,payload.collectorRunId);
   await client.mutation(internal.revenue.configureRealtime,{mode:'live',organizationId:'orga_staging',subscriptionId:'whsub_staging'});
   const liveClaim=await client.mutation(internal.revenue.claimCloseRefresh,{});assert.ok(liveClaim);
-  const published=await client.mutation(internal.revenue.finishCloseRefresh,{lease:liveClaim.lease,version:liveClaim.version,baselineId:liveClaim.baselineId,facts,startedAt:now,fetchedAt:new Date().toISOString()});
+  const published=await client.action(internal.revenue.publishCloseRefresh,{lease:liveClaim.lease,version:liveClaim.version,baselineId:liveClaim.baselineId,facts,startedAt:now,fetchedAt:new Date().toISOString()});
   assert.equal(published.published,true);
   const after=await client.query(internal.revenue.allTimeRevenueInternal,{});
   const health=await client.query(internal.revenue.revenueHealthInternal,{});

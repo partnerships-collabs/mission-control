@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { deriveUnifiedSnapshot, evaluateUnifiedAttempt, UNIFIED_SOURCES } from '../convex/unifiedRevenueMath';
-import { recordUnifiedRunInternal, recordIngestionReceipt, unifiedReport, unifiedHealthReport } from '../convex/unifiedRevenue';
+import { recordIngestionReceipt, unifiedReport, unifiedHealthReport } from '../convex/unifiedRevenue';
+import {publishUnifiedRun} from './convex-harness';
 import { allTimeRevenueInternal, latestSnapshotInternal, revenueHealthInternal, recordCollectionRunInternal, recordAllTimeRunInternal } from '../convex/revenue';
 import { summarizeMondayRows } from '../convex/mondayRevenueMath';
 
@@ -54,6 +55,7 @@ function store() {
     async patch(id:string,values:any){Object.assign(await db.get(id),structuredClone(values));},
   };
   const ctx={db} as any;
+  ctx.scheduler={async runAfter(){return 'scheduled';},async cancel(){}};
   async function seed(f:ReturnType<typeof fixture>) {
     await db.insert('revenue_monday_chunks',{auditId:f.args.mondayAuditId,index:0,rows:f.rows});
     await db.insert('revenue_monday_audits',{auditId:f.args.mondayAuditId,snapshotDate:f.args.snapshotDate,
@@ -61,7 +63,7 @@ function store() {
   }
   return {ctx,table,seed};
 }
-const record=(recordUnifiedRunInternal as any)._handler;
+const record=(ctx:any,args:any)=>publishUnifiedRun(ctx,args);
 const receipt=(recordIngestionReceipt as any)._handler;
 
 test('upstream failure with deliberately omitted audit is not a Monday mismatch or transport failure',async()=>{
