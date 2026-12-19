@@ -15,8 +15,25 @@ export function resolveConvexFunction(ref:unknown){
   return handler;
 }
 
+// Convex Value RPC serialization: object keys are sorted alphabetically and
+// `undefined` properties are stripped before the callee sees the payload.
+export function convexValue(value:any):any{
+  if(Array.isArray(value))return value.map(convexValue);
+  if(value&&typeof value==='object'){
+    const out:Record<string,unknown>={};
+    for(const key of Object.keys(value).sort()){
+      if(value[key]!==undefined)out[key]=convexValue(value[key]);
+    }
+    return out;
+  }
+  return value;
+}
+
 export function convexActionCtx(dbCtx:any){
-  const invoke=async(ref:unknown,args:any={})=>resolveConvexFunction(ref)(dbCtx,args);
+  const invoke=async(ref:unknown,args:any={})=>{
+    const result=await resolveConvexFunction(ref)(dbCtx,convexValue(args??{}));
+    return result===undefined?result:convexValue(result);
+  };
   return Object.assign(dbCtx,{runQuery:invoke,runMutation:invoke,runAction:invoke});
 }
 

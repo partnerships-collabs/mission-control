@@ -3,7 +3,7 @@ import {internalAction,internalMutation,internalQuery} from './_generated/server
 import type {MutationCtx,QueryCtx} from './_generated/server';
 import type {Doc} from './_generated/dataModel';
 import {internal} from './_generated/api';
-import {chicagoDate,closeFact,transactionUuid,type CloseFact} from './realtimeRevenueModel';
+import {chicagoDate,closeFact,canonical,transactionUuid,type CloseFact} from './realtimeRevenueModel';
 import {assertOverrideEvidenceStable,deriveCloseDays,reconcileMonday} from './reconcileMonday';
 import {deriveUnifiedSnapshot,UNIFIED_SOURCES} from './unifiedRevenueMath';
 import {mondayRowValidator,summarizeMondayRows,type MondayRow} from './mondayRevenueMath';
@@ -103,7 +103,7 @@ export const closeRefreshBaselineInternal=internalQuery({args:{baselineId:v.id('
 }});
 
 async function rowsDigest(rows:MondayRow[]){
-  return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(rows))))).map(n=>n.toString(16).padStart(2,'0')).join('');
+  return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(canonical(rows))))).map(n=>n.toString(16).padStart(2,'0')).join('');
 }
 
 export const finishCloseRefresh=internalMutation({args:{lease:v.string(),version:v.number(),baselineId:v.id('revenue_unified_runs'),facts:v.array(closeFact),
@@ -121,7 +121,7 @@ export const finishCloseRefresh=internalMutation({args:{lease:v.string(),version
   if(baseline.evidenceId!==a.evidenceId)throw Error('stale_baseline');
   const date=chicagoDate();
   const closeDays=deriveCloseDays(a.facts,date);
-  if(JSON.stringify(closeDays)!==JSON.stringify(a.closeDays))throw Error('reconciliation_parity_failed');
+  if(canonical(closeDays)!==canonical(a.closeDays))throw Error('reconciliation_parity_failed');
   if(await rowsDigest(a.rows as MondayRow[])!==a.rowsDigest)throw Error('reconciliation_parity_failed');
   const rows=a.rows as MondayRow[];
   const platformMonths=[...baseline.platformMonths];
@@ -183,6 +183,7 @@ export const refreshCloseRealtime=internalAction({args:{},handler:async(ctx):Pro
     return await ctx.runAction(internal.revenue.publishCloseRefresh,{lease:claim.lease,version:claim.version,baselineId:claim.baselineId,facts,startedAt,fetchedAt:new Date().toISOString()});
   }catch(error){
     const e=error as Error&{retryAfter?:number};
+    console.error('refreshCloseRealtime failed:',e instanceof Error?e.message:'unknown');
     await ctx.runMutation(internal.revenue.failCloseRefresh,{lease:claim.lease,rateLimited:e.message==='Close rate limit reached.',...(e.retryAfter?{retryAfter:e.retryAfter}:{})});
     return {failed:true};
   }
